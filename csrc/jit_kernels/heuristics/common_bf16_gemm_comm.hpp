@@ -20,7 +20,7 @@ inline bool can_pipeline_bf16_gemm_rs(const GemmCommTileConfig& config, int m, i
     // Larger shards retain their original reduction and input pipeline.
     const bool partial_two_source_tail = world == 2 && owner_rows >= stages && 2 * owner_rows < sms &&
         local_m % 16 != 0 && local_m % bm < 16 &&
-        int64_t(n) * k * sizeof(cutlass::bfloat16_t) > 4LL * at::cuda::getCurrentDeviceProperties()->l2CacheSize;
+        int64_t(n) * k * sizeof(cutlass::bfloat16_t) > 4LL * device_runtime->get_l2_cache_size();
     const bool multiple_owner_tiles = partial_two_source_tail ||
         (world > 2 && (owner_rows >= 2 || can_align_owner_rows(m, world, bm)));
     return world > 1 && local_m >= 16 && (native_owners || multiple_owner_tiles) &&
@@ -59,7 +59,7 @@ inline void validate_bf16_gemm_rs_config(const GemmCommTileConfig &config, bool 
     const int64_t per_stage = (int64_t(bm) + bn) * bk * 2;
     TORCH_CHECK(int64_t(bm) * bn * 2 <= capacity && stages <= capacity / per_stage,
                 "BF16 GEMM/RS tile exceeds shared-memory capacity");
-    TORCH_CHECK(threads <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock &&
+    TORCH_CHECK(threads <= device_runtime->get_prop()->maxThreadsPerBlock &&
                     (!require_smem || (std::get<0>(smem) > 0 && std::get<0>(smem) <= capacity)),
                 "invalid BF16 GEMM/RS resource budget");
 }
@@ -78,7 +78,8 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
     TORCH_CHECK(warp_k >= 64 && warp_k % 64 == 0 && bk % warp_k == 0, "invalid BF16 GEMM/RS config");
     const GemmRSSmemBudget memory;
     const int64_t weight_bytes = int64_t(n) * k * sizeof(cutlass::bfloat16_t);
-    const int64_t l2 = at::cuda::getCurrentDeviceProperties()->l2CacheSize;
+    const auto properties = device_runtime->get_prop();
+    const int64_t l2 = properties->l2CacheSize;
     const bool cached_weights = weight_bytes <= l2;
     const auto shared_size = [k](int depth, int rows, int columns, int input_k) {
         return deep_gemm_bf16_common::get_smem_config(depth, k, rows, columns, input_k, 2);
@@ -360,7 +361,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
                 const int blocks = gemm_rs_column_rounds(n, columns, budget);
                 const auto bytes = shared_size(depth, bm, columns, bk);
                 if (columns < bn && memory.fits(bytes, blocks) &&
-                        4 * blocks * 32 <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerMultiProcessor)
+                        4 * blocks * 32 <= properties->maxThreadsPerMultiProcessor)
                     config = {budget, bm, columns, bk, wm, wn, depth, bytes};
             } else if (bk == 128 && wn == 16 && bn > 64 && stages == 4) {
                 // Use spare CUs to retire a complete bulk-word group per warp.
@@ -458,7 +459,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
             if (warp_n > 0 && columns % warp_n == 0 && n % columns == 0 &&
                     2 * ceil_div(n, columns) <= 2 * budget) {
                 const auto narrow = estimate({bm, columns, bk, wm, warp_n, depth});
-                if (32 * narrow.warps() <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock && narrow.fits(memory))
+                if (32 * narrow.warps() <= properties->maxThreadsPerBlock && narrow.fits(memory))
                     config = narrow.config(budget);
             }
         }
@@ -560,7 +561,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
         if (columns % wn == 0 && columns > 0 && ceil_div(n, columns) <= sms &&
                 int64_t(rows) * columns < int64_t(bm) * bn) {
             const auto compact = estimate({rows, columns, bk, row_warp, wn, stages});
-            if (32 * compact.warps() <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock && compact.fits(memory))
+            if (32 * compact.warps() <= properties->maxThreadsPerBlock && compact.fits(memory))
                 config = compact.config(sms);
         }
     }
@@ -611,7 +612,7 @@ inline Bf16GemmRSKernelConfig get_bf16_gemm_rs_kernel_config(const Bf16GemmRSCon
     threads *= bk / wk;
     const auto& hw = PpuHwParams::instance();
     const bool input_overlap = tiles > sms && total_smem > hw.tsm_per_cu / 2;
-    const auto* properties = at::cuda::getCurrentDeviceProperties();
+    const auto properties = device_runtime->get_prop();
     const auto memory_policy = deep_gemm_bf16_common::memory_policies_enabled()
         ? deep_gemm_bf16_common::get_memory_execution_policy(m, n, bm, bn, sms, 1, sms,
               properties->multiProcessorCount)
@@ -745,7 +746,7 @@ inline bool select_bf16_ag_ce_wave(GemmCommTileConfig& cfg, const GemmCommTileCo
     const int cus = get_num_sms(), capacity = gemm_comm_smem_capacity(), rows = m / world;
     const int initial_m = std::get<1>(cfg), bk = std::get<3>(cfg);
     if (bk != wk || n < cus * 32) return false;
-    const bool cached = int64_t(2) * n * k <= at::cuda::getCurrentDeviceProperties()->l2CacheSize;
+    const bool cached = int64_t(2) * n * k <= device_runtime->get_l2_cache_size();
     const int native_waves = ceil_div(ceil_div(m, std::get<1>(native)) *
                                      ceil_div(n, std::get<2>(native)), cus);
     std::tuple<double, int, int, int> best{std::numeric_limits<double>::infinity(), 0, 0, 0};
@@ -990,7 +991,7 @@ inline int bf16_ag_warp_k(int output_warps, int bk, int wm, int wn, int k, int d
 // Keep a bounded activation working set while allowing ragged shards to use
 // the same persistent kernel as their neighboring aligned shapes.
 inline int64_t bf16_ag_persistent_input_budget() {
-    return at::cuda::getCurrentDeviceProperties()->l2CacheSize / 2;
+    return device_runtime->get_l2_cache_size() / 2;
 }
 
 // The widest complete shard divisor that still fills most of a CU wave.
@@ -1046,7 +1047,7 @@ inline bool prefer_bf16_ag_weight_exchange(int rows, int n, int k, int world, in
 
 inline void select_bf16_ag_resident(Bf16GemmAGConfig& plan, int m, int n, int k, int world) {
     const int cus = get_num_sms(), rows = m / world, capacity = gemm_comm_smem_capacity();
-    const auto* properties = at::cuda::getCurrentDeviceProperties();
+    const auto properties = device_runtime->get_prop();
     // The narrow consumer score accounts for both activation phases and B.
     const bool cached = int64_t(2) * n * k + int64_t(4) * m * k <= properties->l2CacheSize;
     const bool cached_weights = int64_t(2) * n * k <= properties->l2CacheSize;
@@ -1204,7 +1205,7 @@ inline Bf16GemmAGConfig select_bf16_gemm_ag_config(int m, int n, int k, int worl
                                                    const Bf16GemmAGTile& native, bool ce_available) {
     Bf16GemmAGConfig plan{native};
     const int rows = m / world, cus = get_num_sms();
-    const int64_t cache = at::cuda::getCurrentDeviceProperties()->l2CacheSize;
+    const int64_t cache = device_runtime->get_l2_cache_size();
     const int64_t activation_bytes = int64_t(m) * k * 2;
     const bool phase_fits = activation_bytes <= cache - int64_t(n) * k * 2;
     if (ce_available && !phase_fits && prefer_bf16_ag_weight_exchange(rows, n, k, world, cus)) {

@@ -13,7 +13,12 @@
 #include "../heuristics/gemm_comm.hpp"
 
 #include "../../utils/hggc_copy_engine.hpp"
+#include <c10/cuda/CUDAFunctions.h>
+#if __has_include(<c10/cuda/CUDAEvent.h>)
+#include <c10/cuda/CUDAEvent.h>
+#else
 #include <ATen/cuda/CUDAEvent.h>
+#endif
 #include <hggc_runtime_api.h>
 #include "ppu0015/fp8_gemm.hpp"
 #include <deep_gemm/common/utils_cutlass3.cuh>
@@ -302,7 +307,7 @@ struct GemmCommContext {
     }
 
     void validate_device(const torch::Tensor& input) const {
-        TORCH_CHECK(input.get_device() == device && at::cuda::current_device() == device,
+        TORCH_CHECK(input.get_device() == device && c10::cuda::current_device() == device,
                     "GEMM communication requires the workspace device to be current");
     }
 
@@ -522,7 +527,8 @@ class GemmAGTransport {
                 auto owner = std::make_unique<CopyStream>(device);
                 HggcCopyEngine::create(&owner->value, channel);
                 handles.push_back(reinterpret_cast<uint64_t>(owner->value));
-                wrapped.push_back(c10::cuda::getStreamFromExternal(owner->value, device));
+                wrapped.push_back(c10::cuda::getStreamFromExternal(
+                    reinterpret_cast<decltype(c10::cuda::getCurrentCUDAStream().stream())>(owner->value), device));
                 owners.push_back(std::move(owner));
             }
         }
