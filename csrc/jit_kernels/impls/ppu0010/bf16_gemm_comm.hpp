@@ -90,7 +90,7 @@ inline auto launch_bf16_gemm_rs(const torch::Tensor &a, const torch::Tensor &b, 
     validate_bf16_gemm_rs_config(config, b_n_major);
     TORCH_CHECK(wk >= 64 && wk % 64 == 0 && bk % wk == 0 && (is_ppu1v5_device() || wk == bk), "invalid BF16 warp K");
     TORCH_CHECK(int64_t(bm / wm) * (bn / wn) * (bk / wk) * 32 <=
-                    at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock,
+                    device_runtime->get_prop()->maxThreadsPerBlock,
                 "BF16 GEMM/RS warp K exceeds block capacity");
     using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     const auto sa = cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(m, k, 1));
@@ -283,7 +283,7 @@ inline auto prepare_bf16_gemm_ag_kernel(const torch::Tensor& input, const torch:
                     std::get<0>(smem) <= gemm_comm_smem_capacity(),
                 "invalid selected AllGather GEMM configuration");
     const int threads = (bm / wm) * (bn / wn) * (bk / wk) * 32;
-    TORCH_CHECK(threads > 0 && threads <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock,
+    TORCH_CHECK(threads > 0 && threads <= device_runtime->get_prop()->maxThreadsPerBlock,
                 "AllGather GEMM tile exceeds thread capacity");
     const int64_t tiles = int64_t((m + int64_t(bm) - 1) / bm) * ((n + int64_t(bn) - 1) / bn);
     TORCH_CHECK(tiles <= INT_MAX, "AllGather GEMM scheduler exceeds int32 capacity");
@@ -425,7 +425,7 @@ inline GemmAGResources launch_bf16_resident_gemm_ag(
     const int64_t reduction_shared = tiny ? 0 : int64_t(block_k / wk - 1) * bm * bn * sizeof(float);
     TORCH_CHECK(copies <= math_tiles && grid <= sms && shared <= gemm_comm_smem_capacity() &&
                     reduction_shared <= math_shared &&
-                    threads <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock,
+                    threads <= device_runtime->get_prop()->maxThreadsPerBlock,
                 "resident serial AllGather GEMM resources unavailable");
     Bf16GemmAGResidentRuntime::Args args{
         {dim3(grid), dim3(threads), shared},
