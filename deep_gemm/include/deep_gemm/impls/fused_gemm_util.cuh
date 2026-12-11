@@ -648,4 +648,190 @@ atomic_scatter_impl(
     m_indices[cumsum[kNumGroups + eid] + offset] = eid;
 }
 
+
+// =============================================================================
+// Single-kernel moe_align_with_topk for numel <= 16384; expert-local order is
+// unspecified. Mirrors moe_align_single_block_kernel_impl and additionally
+// populates sorted_topk_ids, barrier_counters, and padded_expert_offsets.
+// 1 block x 1024 threads.
+// =============================================================================
+template <int BLOCK_M, int kNumGroups, int kTopK, int BLOCK_SIZE = 1024>
+__device__ __forceinline__ void
+moe_align_topk_single_block_kernel_impl(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ sorted_topk_ids,
+    int32_t* __restrict__ m_rows,
+    int32_t* __restrict__ expert_ids_and_cumsum,
+    int32_t* __restrict__ aligned_num_m_blocks,
+    int32_t* __restrict__ inv_perm,
+    int32_t* __restrict__ m_indices,
+    int32_t* __restrict__ barrier_counters,
+    int32_t* __restrict__ padded_expert_offsets,
+    int numel,
+    int s_total_ub)
+{
+    constexpr int WARP_SIZE = 32;
+    __shared__ int cursor[kNumGroups], padded[kNumGroups], compact[kNumGroups];
+    __shared__ int2 totals[(kNumGroups + WARP_SIZE - 1) / WARP_SIZE];
+    const int tid = threadIdx.x;
+    // =======================================================================
+    // Phase 1: Initialize counters and fill sorted_token_ids / sorted_topk_ids
+    // =======================================================================
+    if (tid < kNumGroups) cursor[tid] = 0;
+    if (tid < 2) barrier_counters[tid] = 0;
+    // Fill PAD via int4 stride-write (PAD value = shape_m = numel / kTopK)
+    constexpr int shape_m_div = kTopK;  // divisor is compile-time constant
+    int shape_m = numel / shape_m_div;
+    int4 fill_val = make_int4(shape_m, shape_m, shape_m, shape_m);
+    int4 fill_slot = make_int4(-1, -1, -1, -1);
+    int4* out_vec = (int4*)sorted_token_ids;
+    int4* slot_vec = (int4*)sorted_topk_ids;
+    for (int i = threadIdx.x; i < s_total_ub / 4; i += BLOCK_SIZE) {
+        out_vec[i] = fill_val;
+        slot_vec[i] = fill_slot;
+    }
+    for (int i = s_total_ub / 4 * 4 + threadIdx.x; i < s_total_ub; i += BLOCK_SIZE) {
+        sorted_token_ids[i] = shape_m;
+        sorted_topk_ids[i] = -1;
+    }
+    __syncthreads();
+    // =======================================================================
+    // Phase 2: Initialize m_indices, count routes and reserve expert-local slots
+    // =======================================================================
+    static_assert(kNumGroups <= BLOCK_SIZE, "one thread per expert is required");
+    constexpr int rounds = 16384 / BLOCK_SIZE;
+    int offsets[rounds];
+    #pragma unroll
+    for (int c = 0; c < rounds; ++c) {
+        const int i = tid + c * BLOCK_SIZE;
+        if (c * BLOCK_SIZE >= numel) break;
+        if (i < numel) m_indices[i] = -1;
+        const int e = i < numel ? topk_ids[i] : -1;
+        offsets[c] = (e >= 0 && e < kNumGroups) ? atomicAdd(&cursor[e], 1) : 0;
+    }
+    __syncthreads();
+    // =======================================================================
+    // Phase 3: Compute expert starts and emit GEMM block metadata
+    // =======================================================================
+    const int count = tid < kNumGroups ? cursor[tid] : 0;
+    const int extent = cute::round_up(count, BLOCK_M);
+    int p = extent, c = count;
+    const int warp = __ppu_read_warpid();
+    const int lane = __ppu_read_laneid();
+    if (warp < (kNumGroups + WARP_SIZE - 1) / WARP_SIZE) {
+        #pragma unroll
+        for (int d = 1; d < WARP_SIZE; d *= 2) {
+            int a = __shfl_up_sync(0xFFFFFFFF, p, d);
+            int b = __shfl_up_sync(0xFFFFFFFF, c, d);
+            if (lane >= d) {
+                p += a;
+                c += b;
+            }
+        }
+        if (lane == WARP_SIZE - 1) totals[warp] = make_int2(p, c);
+    }
+    __syncthreads();
+    if (tid < kNumGroups) {
+        for (int w = 0; w < warp; ++w) {
+            p += totals[w].x;
+            c += totals[w].y;
+        }
+        padded[tid] = p - extent;
+        padded_expert_offsets[tid] = p - extent;
+        compact[tid] = c - count;
+        m_rows[tid] = count;
+        if (tid == kNumGroups - 1) *aligned_num_m_blocks = p / BLOCK_M;
+        const int4 info =
+            make_int4(tid, count, (p - extent) / BLOCK_M, c - count);
+        int4* metadata = reinterpret_cast<int4*>(expert_ids_and_cumsum);
+        for (int pos = p - extent; pos < p; pos += BLOCK_M) {
+            metadata[pos / BLOCK_M] = info;
+        }
+    }
+    __syncthreads();
+    // =======================================================================
+    // Phase 4: Scatter token/topk IDs and write inverse/compact expert mappings
+    // =======================================================================
+    #pragma unroll
+    for (int c = 0; c < rounds; ++c) {
+        const int i = tid + c * BLOCK_SIZE;
+        if (i >= numel) break;
+        const int e = topk_ids[i];
+        if (e < 0 || e >= kNumGroups) {
+            inv_perm[i] = -1;
+            continue;
+        }
+        sorted_token_ids[padded[e] + offsets[c]] = i / kTopK;
+        sorted_topk_ids[padded[e] + offsets[c]] = i % kTopK;
+        inv_perm[i] = compact[e] + offsets[c];
+        m_indices[compact[e] + offsets[c]] = e;
+    }
+}
+
+
+// -- K1 (with topk): block_count_with_fill_topk ------------------------------
+template <int BLOCK_SIZE, int kNumGroups, int kTopK>
+__device__ __forceinline__ void
+block_count_with_fill_topk_impl(
+    const int32_t* __restrict__ topk_ids,        // [numel] flattened topk_ids
+    int32_t* __restrict__ sorted_token_ids,      // [s_total_ub] output, stride-filled with PAD_ID
+    int32_t* __restrict__ sorted_topk_ids,       // [s_total_ub] output, filled with -1
+    int32_t* __restrict__ barrier_counters,      // [2] output, zero-initialized for FC2 barrier
+    int32_t* __restrict__ block_counts,          // [NUM_BLOCKS * kNumGroups] output
+    int32_t* __restrict__ m_indices,             // [numel] initialized for GEMM2
+    int numel,                                   // total elements = M * topk
+    int s_total_ub,                              // upper bound of s_total (= max_num_m_blocks * BLOCK_M)
+    int bid)                                     // logical block index
+{
+    size_t idx = static_cast<size_t>(bid) * BLOCK_SIZE + threadIdx.x;
+    if (idx < static_cast<size_t>(s_total_ub)) {
+        sorted_topk_ids[idx] = -1;
+    }
+    if (idx < 2) {
+        barrier_counters[idx] = 0;
+    }
+    block_count_with_fill_impl<BLOCK_SIZE, kNumGroups, kTopK>(
+        topk_ids, sorted_token_ids, block_counts, m_indices, numel, s_total_ub, bid);
+}
+
+
+// -- K4 (with topk): atomic_scatter_topk -------------------------------------
+template <int BLOCK_SIZE, int kTopK>
+__device__ __forceinline__ void
+atomic_scatter_topk_impl(
+    const int32_t* __restrict__ topk_ids,            // [numel] flattened topk_ids
+    int32_t* __restrict__ sorted_token_ids,          // [s_total_ub] output
+    int32_t* __restrict__ sorted_topk_ids,           // [s_total_ub] output
+    int32_t* __restrict__ inv_perm,                  // [numel] output
+    int32_t* __restrict__ m_indices,                 // [numel] per-row expert ID for nopad GEMM2
+    const int32_t* __restrict__ cumsum,              // [2 * kNumGroups] padded starts, then compact starts from K3
+    int32_t* __restrict__ expert_cursors,            // first kNumGroups entries: cursor
+    int numel,                                       // = M * topk
+    int kNumGroups,                                  // runtime
+    int bid)                                         // logical block index
+{
+    const int idx = bid * BLOCK_SIZE + threadIdx.x;
+    const int eid = idx < numel ? topk_ids[idx] : -1;
+    // All active lanes participate in peer grouping and broadcast before returning.
+    const unsigned active = __activemask();
+    const unsigned peers = __match_any_sync(active, eid);
+    const int leader = __ffs(peers) - 1;
+    const bool valid = static_cast<unsigned>(eid) < static_cast<unsigned>(kNumGroups);
+    int base = 0;
+    if (valid && (threadIdx.x % 32) == leader)
+        base = atomicAdd(&expert_cursors[eid], __popc(peers));
+    base = __shfl_sync(active, base, leader);
+    const int offset = base + __popc(peers & __ppu_read_lanemask_lt());
+    if (idx >= numel) return;
+    if (static_cast<unsigned>(eid) >= static_cast<unsigned>(kNumGroups)) {
+        inv_perm[idx] = -1;
+        return;
+    }
+    sorted_token_ids[cumsum[eid] + offset] = idx / kTopK;
+    sorted_topk_ids[cumsum[eid] + offset] = idx % kTopK;
+    inv_perm[idx] = cumsum[kNumGroups + eid] + offset;
+    m_indices[cumsum[kNumGroups + eid] + offset] = eid;
+}
+
 } // namespace deep_gemm

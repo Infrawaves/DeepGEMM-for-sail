@@ -31,12 +31,11 @@ __device__ __forceinline__ void wait_copy_stripe(
 }
 
 __device__ __forceinline__ void grid_sync(
-        layout::MegaMoESignals& signals,
+        uint32_t* counter,
         uint32_t num_blocks, uint32_t block_idx, uint32_t thread_idx) {
     constexpr uint32_t kFinishTag = 0x80000000u;
     __syncthreads();
     if (thread_idx == 0) {
-        auto* counter = &signals.grid_sync_count;
         const uint32_t old_value = tix::atomic_add_rel(
             counter, block_idx == 0 ? kFinishTag - (num_blocks - 1) : 1);
         uint32_t new_value;
@@ -45,6 +44,12 @@ __device__ __forceinline__ void grid_sync(
         } while (((new_value ^ old_value) & kFinishTag) == 0);
     }
     __syncthreads();
+}
+
+__device__ __forceinline__ void grid_sync(
+        layout::MegaMoESignals& signals,
+        uint32_t num_blocks, uint32_t block_idx, uint32_t thread_idx) {
+    grid_sync(&signals.grid_sync_count, num_blocks, block_idx, thread_idx);
 }
 
 // Call after all local writers have released their stores.

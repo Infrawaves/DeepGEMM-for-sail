@@ -74,9 +74,13 @@ from ._C import (
     fp4_gemm_nt,
     m_grouped_fp4_gemm_nt_masked,
     m_grouped_fp4_gemm_nt_nopad,
+    m_grouped_fp4_gemm_nt_fc2_combine,
+    get_m_grouped_fp4_nopad_config,
     m_grouped_fp4_gemm_nt_fused,
     # MoE kernels
     moe_align_block_size,
+    moe_align_block_size_with_topk,
+    get_moe_align_fp4_block_m,
     # SiLU / SiTU activation with explicit output mode and optional quantization
     ActivationMode, QuantMode,
     activation_and_mul, activation_and_mul_masked,
