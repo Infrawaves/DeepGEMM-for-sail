@@ -3,6 +3,7 @@
 #include "../utils/compatibility.hpp"
 #include "../utils/layout.hpp"
 #include <torch/extension.h>
+#include <c10/core/DeviceGuard.h>
 #include <limits>
 #include "../jit_kernels/impls/epilogue_class.hpp"
 #include "../jit_kernels/impls/fp8_gemm.hpp"
@@ -1204,6 +1205,110 @@ static void m_grouped_fp4_gemm_nt_nopad(const std::pair<torch::Tensor, torch::Te
     }
 }
 
+// Shape-only diagnostic used to pair the same production configuration across epilogues.
+// k denotes packed bytes, matching the last dimension of the FP4 operand.
+static auto get_m_grouped_fp4_nopad_config(int m, int n, int k, int num_groups,
+                                           const std::optional<ConfigTuple>& configs = std::nullopt) {
+    TORCH_CHECK(m > 0 && n > 0 && k > 0 && num_groups > 0, "expected positive FP4 nopad dimensions");
+    const auto plan = select_m_grouped_fp4_nopad_plan(m, n, k, num_groups, configs);
+    return std::make_tuple(plan.config, plan.n_expand, plan.overlap_prologue);
+}
+
+static void m_grouped_fp4_gemm_nt_fc2_combine(
+    const std::pair<torch::Tensor, torch::Tensor>& a,
+    const std::pair<torch::Tensor, torch::Tensor>& b,
+    const torch::Tensor& m_rows,
+    const torch::Tensor& padded_expert_offsets,
+    const torch::Tensor& sorted_token_ids,
+    const torch::Tensor& sorted_topk_ids,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& accumulator,
+    const torch::Tensor& out,
+    const torch::Tensor& barrier_counters,
+    float routed_scaling_factor = 1.0f,
+    const py::object& layout_ready_event = py::none(),
+    const std::optional<ConfigTuple>& configs = std::nullopt) {
+    const auto& lhs = a.first;
+    const auto& lhs_scales = a.second;
+    const auto& rhs = b.first;
+    const auto& rhs_scales = b.second;
+
+    const auto& [m, k] = get_shape<2>(lhs);
+    const auto& [num_groups, n, k_] = get_shape<3>(rhs);
+    const auto& [num_tokens, topk] = get_shape<2>(topk_weights);
+
+    const auto device = lhs.device();
+    const c10::DeviceGuard device_guard(device);
+    for (const auto* tensor : {&lhs, &rhs, &topk_weights, &accumulator, &out,
+                               &m_rows, &padded_expert_offsets,
+                               &sorted_token_ids, &sorted_topk_ids, &barrier_counters}) {
+        TORCH_CHECK(tensor->device() == device && tensor->is_contiguous(),
+                    "fc2 atomic combine expects contiguous tensors on the same PPU");
+    }
+    TORCH_CHECK(lhs_scales.device() == device && rhs_scales.device() == device,
+                "fc2 scales must reside with their operands");
+    TORCH_CHECK(k == k_ && num_groups > 0 && k > 0 && k % 16 == 0 &&
+                m == topk_weights.numel(), "incompatible packed fc2 operand or routing shape");
+    TORCH_CHECK(out.sizes() == at::IntArrayRef({num_tokens, n}) && accumulator.sizes() == out.sizes() &&
+                accumulator.scalar_type() == at::kFloat && out.scalar_type() == at::kBFloat16,
+                "expected FP32 accumulator and BF16 output of shape [tokens, hidden]");
+    if (num_tokens == 0 || n == 0 || topk == 0) {
+        if (num_tokens && n) {
+            accumulator.zero_();
+            out.zero_();
+        }
+        if (!layout_ready_event.is_none()) {
+            layout_ready_event.attr("record")();
+        }
+        return;
+    }
+    TORCH_CHECK(m_rows.sizes() == at::IntArrayRef({num_groups}) && m_rows.scalar_type() == at::kInt &&
+                padded_expert_offsets.sizes() == m_rows.sizes() && barrier_counters.numel() == 2 &&
+                sorted_topk_ids.sizes() == sorted_token_ids.sizes(), "invalid fc2 routing metadata");
+
+    // --- Scales layout check & preprocess (mirrors m_grouped_fp4_gemm_nt_nopad) ---
+    torch::Tensor lhs_scales_t = lhs_scales;
+    torch::Tensor rhs_scales_t = rhs_scales;
+    if (!deep_gemm_fp4_common::check_mxfp4_scales_layout(lhs_scales_t)) {
+        lhs_scales_t = deep_gemm_fp4_common::preprocess_mxfp4_scales(lhs_scales_t);
+    }
+    if (!deep_gemm_fp4_common::check_mxfp4_scales_layout(rhs_scales_t)) {
+        rhs_scales_t = deep_gemm_fp4_common::post_preprocess_mxfp4_scales(rhs_scales_t);
+        if (!deep_gemm_fp4_common::check_mxfp4_scales_layout(rhs_scales_t)) {
+            rhs_scales_t = deep_gemm_fp4_common::preprocess_mxfp4_scales(rhs_scales_t);
+        }
+    }
+    DG_HOST_ASSERT(deep_gemm_fp4_common::check_mxfp4_scales_layout(lhs_scales_t));
+    DG_HOST_ASSERT(deep_gemm_fp4_common::check_mxfp4_scales_layout(rhs_scales_t));
+
+    const int scale_k = ceil_div(k, 32);
+    TORCH_CHECK(lhs_scales_t.sizes() == at::IntArrayRef({m, scale_k}) &&
+                rhs_scales_t.sizes() == at::IntArrayRef({num_groups, n, scale_k}),
+                "invalid MXFP4 scale shape");
+
+    const EpilogueFc2CombineParams epilogue_params{
+        .ptr_D                 = padded_expert_offsets.data_ptr<int32_t>(),
+        .sorted_token_ids      = sorted_token_ids.data_ptr<int32_t>(),
+        .sorted_topk_ids       = sorted_topk_ids.data_ptr<int32_t>(),
+        .topk_weights          = topk_weights.data_ptr<float>(),
+        .accumulator           = accumulator.data_ptr<float>(),
+        .out                   = reinterpret_cast<uint16_t*>(out.data_ptr<at::BFloat16>()),
+        .barrier_counters      = reinterpret_cast<uint32_t*>(barrier_counters.data_ptr<int32_t>()),
+        .num_tokens            = num_tokens,
+        .topk                  = topk,
+        .routed_scaling_factor = routed_scaling_factor,
+    };
+
+    const auto arch_major = device_runtime->get_arch_major();
+    if (arch_major == 8) {
+        m_grouped_gemm_fp4_fp4_bf16_nt_fc2_combine_impl(
+            lhs, lhs_scales_t, rhs, rhs_scales_t, m_rows, epilogue_params,
+            m, n, k, num_groups, configs, layout_ready_event);
+    } else {
+        DG_HOST_UNREACHABLE("Unsupported architecture");
+    }
+}
+
 void m_grouped_bf16_gemm_nt_fused(const torch::Tensor& lhs, const torch::Tensor& rhs,
                                   const torch::Tensor& out, const torch::Tensor& m_rows,
                                   const torch::Tensor& expert_ids_and_cumsum,
@@ -1626,6 +1731,46 @@ MoeAlignReturn moe_align_block_size(
 
     return moe_align_block_size_impl(lhs, rhs, topk_ids, perchannel_quant, config,
                                      enable_act_and_quant_fusing, lhs_scale_group_size, rhs_scale_block_size);
+}
+
+// FakeTensor needs the same padded map shape as the runtime, including custom tile configs.
+static int get_moe_align_fp4_block_m(int num_routes, int n, int packed_k, int num_groups) {
+    TORCH_CHECK(num_groups > 0, "Expected a positive expert count");
+    return std::get<1>(moe_align_fp4_config(num_routes, n, packed_k, num_groups, get_num_sms(), false));
+}
+
+MoeAlignWithTopkReturn moe_align_block_size_with_topk(
+    const torch::Tensor& lhs,
+    const torch::Tensor& rhs,
+    const torch::Tensor& topk_ids,
+    bool perchannel_quant = false,
+    std::optional<FusedConfigTuple> config = std::nullopt,
+    bool enable_act_and_quant_fusing = false,
+    int lhs_scale_group_size = 0, int rhs_scale_block_size = 0) {
+    DG_HOST_ASSERT(topk_ids.dtype() == torch::kInt32);
+    DG_HOST_ASSERT(topk_ids.dim() == 2);
+
+    const bool nvfp4 = lhs.scalar_type() == torch::kFloat8_e4m3fn && rhs.scalar_type() == torch::kInt32;
+    TORCH_CHECK(lhs_scale_group_size == 0 || lhs_scale_group_size == 16 ||
+                    (lhs_scale_group_size > 0 && lhs_scale_group_size % 32 == 0),
+                "Activation scale group must be 0 (per row), 16, or a positive multiple of 32");
+    TORCH_CHECK(rhs_scale_block_size == 0 || rhs_scale_block_size == 128,
+                "rhs_scale_block_size must be 0 (per channel) or 128 (128x128 blocks)");
+    TORCH_CHECK(nvfp4 || (lhs_scale_group_size == 0 && rhs_scale_block_size == 0),
+                "Scale granularity options require NVFP4 prepared weights");
+    if (nvfp4) {
+        TORCH_CHECK(lhs.dim() == 2 && lhs.size(1) > 0 && lhs.size(1) % 32 == 0 &&
+                        rhs.dim() == 3 && rhs.size(0) > 0 && rhs.size(1) == lhs.size(1) / 32 &&
+                        rhs.size(2) > 0 && rhs.size(2) % 256 == 0,
+                    "NVFP4 routing requires prepared int32 weights [E,K/32,4*N], N%64=0 and K%32=0");
+    }
+
+    DG_HOST_ASSERT(topk_ids.is_contiguous() && topk_ids.size(0) == lhs.size(0) && topk_ids.size(1) > 0);
+    DG_HOST_ASSERT(lhs.device() == rhs.device() && lhs.device() == topk_ids.device());
+    const c10::DeviceGuard device_guard(lhs.device());
+
+    return moe_align_block_size_with_topk_impl(lhs, rhs, topk_ids, perchannel_quant, config,
+                                               enable_act_and_quant_fusing, lhs_scale_group_size, rhs_scale_block_size);
 }
 // The problem sizes the W4A16 implementations need, derived from the operands here so the API layer
 // owns the shape contract.
@@ -2098,6 +2243,15 @@ layout (1, sfm) expected by the Gemm2 SFA reader. Unlike the masked variant, bot
           py::arg("m_rows") = std::nullopt, py::arg("compiled_dims") = "nk",
           py::arg("out_scale") = std::nullopt, py::arg("swiglu_limit") = std::nullopt, py::arg("configs") = std::nullopt,
           py::arg("activation_type") = std::nullopt, py::arg("layout_ready_event") = py::none());
+    m.def("get_m_grouped_fp4_nopad_config", &get_m_grouped_fp4_nopad_config,
+          py::arg("m"), py::arg("n"), py::arg("k"), py::arg("num_groups"),
+          py::arg("configs") = std::nullopt);
+    m.def("m_grouped_fp4_gemm_nt_fc2_combine", &m_grouped_fp4_gemm_nt_fc2_combine,
+          py::arg("a"), py::arg("b"), py::arg("m_rows"), py::arg("padded_expert_offsets"),
+          py::arg("sorted_token_ids"), py::arg("sorted_topk_ids"), py::arg("topk_weights"),
+          py::arg("accumulator"), py::arg("out"), py::arg("barrier_counters"),
+          py::arg("routed_scaling_factor") = 1.0f, py::arg("layout_ready_event") = py::none(),
+          py::arg("configs") = std::nullopt);
     m.def("m_grouped_fp4_gemm_nt_masked", &m_grouped_fp4_gemm_nt_masked,
           R"(MoE GroupedMasked FP4 GEMM.
 
@@ -2223,6 +2377,15 @@ independent of execution. See docs/api/nvfp4_w4a8.md for examples.
           "Prepare fused routing metadata and return the matching GEMM config. "
           "For NVFP4 prepared weights, pass the same scale granularity options as GEMM. "
           "An explicit config overrides internal tile selection.",
+          py::arg("lhs"), py::arg("rhs"), py::arg("topk_ids"),
+          py::arg("perchannel_quant") = false, py::arg("config") = std::nullopt,
+          py::arg("enable_act_and_quant_fusing") = false, py::kw_only(),
+          py::arg("lhs_scale_group_size") = 0, py::arg("rhs_scale_block_size") = 0);
+    m.def("get_moe_align_fp4_block_m", &get_moe_align_fp4_block_m,
+          py::arg("num_routes"), py::arg("n"), py::arg("packed_k"), py::arg("num_groups"));
+    m.def("moe_align_block_size_with_topk", &moe_align_block_size_with_topk,
+          "Return moe_align_block_size metadata plus sorted top-k slots, two fc2 barrier counters, "
+          "and padded expert offsets.",
           py::arg("lhs"), py::arg("rhs"), py::arg("topk_ids"),
           py::arg("perchannel_quant") = false, py::arg("config") = std::nullopt,
           py::arg("enable_act_and_quant_fusing") = false, py::kw_only(),

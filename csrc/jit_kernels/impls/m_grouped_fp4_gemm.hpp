@@ -4,6 +4,7 @@
 
 #include "fp4_gemm.hpp"
 #include "fp8_gemm.hpp"
+#include <deep_gemm/epilogue/fp4_epilogue_fc2_combine.cuh>
 
 using namespace deep_gemm_fp4_common;
 namespace deep_gemm {
@@ -593,6 +594,259 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
     }
 
     return {block_m, ceil_div(n, block_n)};
+}
+
+// =============================================================================
+// GroupedNoPad FP4 GEMM + Atomic Weighted FC2 Combine
+// =============================================================================
+
+struct FP4NoPadLaunchPlan {
+    ConfigTuple config;
+    int n_expand;
+    bool overlap_prologue;
+};
+
+// Match the bias-free MGroupedNoPad heuristic and N-expansion rules.
+inline FP4NoPadLaunchPlan select_m_grouped_fp4_nopad_plan(
+    int m, int n, int k, int num_groups, const std::optional<ConfigTuple>& configs) {
+    const int expected_m = ceil_div(m, num_groups);
+    ConfigTuple selected_config;
+    if (configs.has_value()) {
+        selected_config = *configs;
+        auto& [num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = selected_config;
+        TORCH_CHECK(num_sms > 0 && block_m > 0 && block_n > 0 && block_k > 0 &&
+                    warp_m > 0 && warp_n > 0 && num_stages >= 2 &&
+                    block_m % warp_m == 0 && block_n % warp_n == 0,
+                    "invalid FP4 nopad tile config");
+        smem_config = deep_gemm_fp4_common::get_smem_config_fp4(
+            num_stages, block_m, block_n, warp_m, warp_n, block_k, n, false, false);
+    } else {
+        selected_config = deep_gemm_fp4_common::get_best_configs(
+            m, expected_m, n, k, num_groups, get_num_sms(), false, false, GemmType::MGroupedNoPad);
+    }
+
+    int n_expand = 1;
+    const int block_n = std::get<2>(selected_config);
+    if (k <= 512 && n % (block_n * 4) == 0) {
+        n_expand = 4;
+    }
+    if (k <= 128 && n % (block_n * 8) == 0) {
+        n_expand = 8;
+    }
+    const bool overlap_prologue = deep_gemm_fp4_common::use_overlap_prologue(
+        selected_config, GemmType::MGroupedNoPad, num_groups, expected_m, m, n, k, n_expand,
+        /*has_bias=*/false, /*enable_sbo_overlap=*/false, /*fuse_act_quant=*/false);
+    return {selected_config, n_expand, overlap_prologue};
+}
+
+class MGroupedFP4Fc2CombineRuntime final : public LaunchRuntime<MGroupedFP4Fc2CombineRuntime> {
+public:
+    static constexpr const char* kKernelName = "fp4_grouped_deep_gemm_nopad_fc2_combine";
+
+    struct LaunchInfo {
+        int block_m, block_n, block_k, warp_m, warp_n, num_groups, num_stages;
+        int n, k, n_expand;
+        bool overlap_prologue;
+        std::string kernel_name;
+    };
+
+    struct Args {
+        LaunchInfo launch_info;
+        LaunchArgs launch_args;
+        FP4GemmRuntime::GemmKernelParamsT<EpilogueFc2CombineParams> kernel_params;
+    };
+
+    static auto compile_key(const Args& args) {
+        const auto& info = args.launch_info;
+        return std::make_tuple(info.n, info.k, info.num_groups,
+                               info.block_m, info.block_n, info.block_k,
+                               info.warp_m, info.warp_n, info.num_stages,
+                               info.n_expand, info.overlap_prologue,
+                               args.launch_args.smem_size);
+    }
+
+    static std::string generate_impl(const Args& args) {
+        using HostParams = decltype(args.kernel_params);
+        const auto& info = args.launch_info;
+        return fmt::format(R"(
+#include <deep_gemm/impls/m_grouped_fp4_gemm_fc2_combine.cuh>
+namespace deep_gemm {{
+using GemmKernel = MGroupedFp4Fc2CombineKernel<
+    {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>::GemmKernel;
+using DeviceParams = typename GemmKernel::Params;
+static_assert(GemmKernel::SharedStorageSize == {},
+              "fc2 combine shared-memory size mismatch");
+static_assert(offsetof(DeviceParams, mainloop) == {} &&
+              offsetof(DeviceParams, epilogue) == {} &&
+              offsetof(DeviceParams, scheduler) == {} &&
+              sizeof(DeviceParams) <= {},
+              "fc2 combine host and device launch layouts differ");
+
+extern "C"
+__launch_bounds__(GemmKernel::MaxThreadsPerBlock, GemmKernel::MinBlocksPerMultiprocessor)
+__global__ void {}(DeviceParams params) {{
+    extern __shared__ char smem[];
+    m_grouped_fp4_gemm_fc2_combine_kernel_impl<GemmKernel>(params, smem);
+}}
+}}  // namespace deep_gemm
+)",
+            info.n, info.k, info.num_groups,
+            info.block_m, info.block_n, info.block_k,
+            info.warp_m, info.warp_n, info.num_stages,
+            info.n_expand, info.overlap_prologue,
+            args.launch_args.smem_size,
+            offsetof(HostParams, collective_mainloop_params),
+            offsetof(HostParams, collective_epilogue_params),
+            offsetof(HostParams, scheduler),
+            sizeof(HostParams),
+            info.kernel_name);
+    }
+
+    static int get_max_active_blocks_per_cu(const KernelHandle& kernel, const LaunchArgs& launch_args) {
+        int blocks_per_cu = 0;
+#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
+        DG_HGGC_RUNTIME_CHECK(hggcFuncSetAttribute(
+            kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, launch_args.smem_size));
+        DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_cu, kernel, launch_args.block_dim.x, launch_args.smem_size));
+#else
+        DG_HGGC_DRIVER_CHECK(lazy_hgFuncSetAttribute(
+            kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, launch_args.smem_size));
+        DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_cu, kernel, launch_args.block_dim.x, launch_args.smem_size));
+#endif
+        TORCH_CHECK(blocks_per_cu > 0, "fc2 atomic combine tile cannot reside on this PPU");
+        return blocks_per_cu;
+    }
+
+    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, const Args& args) {
+        LaunchAttrHandle coop{};
+#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
+        coop.id = hggcLaunchAttributeCooperative;
+        coop.val.cooperative = 1;
+#else
+        coop.id = HG_LAUNCH_ATTRIBUTE_COOPERATIVE;
+        coop.value.cooperative = 1;
+#endif
+        config.attrs = &coop;
+        config.numAttrs = 1;
+        auto params = args.kernel_params;
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, params));
+    }
+};
+
+static void m_grouped_gemm_fp4_fp4_bf16_nt_fc2_combine_impl(
+    const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
+    const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
+    const torch::Tensor& m_rows, const EpilogueFc2CombineParams& epilogue_params,
+    const int& m, const int& n, const int& k, const int& num_groups,
+    std::optional<ConfigTuple> configs = std::nullopt,
+    const pybind11::object& layout_ready_event = pybind11::none()) {
+    static constexpr GemmType kGemmType = GemmType::MGroupedNoPad;
+    const int expected_m = ceil_div(m, num_groups);
+
+    const auto [selected_config, n_expand, overlap_prologue] =
+        select_m_grouped_fp4_nopad_plan(m, n, k, num_groups, configs);
+    const auto& [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = selected_config;
+
+    // For odd N the ordinary store epilogue uses TSM; the FC2 atomic-combine epilogue uses no TSM.
+    const int smem_size = n % 2 == 0
+                              ? std::get<0>(smem_config)
+                              : std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                                    num_stages, block_m, block_n, warp_m, warp_n, block_k, block_n, false, false));
+
+    using StrideA = cute::Stride<int64_t, cute::Int<1>, int64_t>;
+    using StrideB = cute::Stride<int64_t, cute::Int<1>, int64_t>;
+    using StrideSFA = cute::Stride<cute::Int<1>, int64_t, int64_t>;
+    using StrideSFB = cute::Stride<cute::Int<1>, int64_t, int64_t>;
+    const int scale_k = ceil_div(k, 32);
+
+    FP4GemmRuntime::MainLoopArguments mainloop_params{
+        cute::make_shape(m, n, k),
+        lhs.data_ptr<uint8_t>(),
+        cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, k, 1)),
+        rhs.data_ptr<uint8_t>(),
+        cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, k, 1)),
+        lhs_scales.data_ptr<uint16_t>(),
+        cutlass::make_cute_packed_stride(StrideSFA{}, cute::make_shape(m, scale_k, 1)),
+        rhs_scales.data_ptr<uint16_t>(),
+        cutlass::make_cute_packed_stride(StrideSFB{}, cute::make_shape(n, scale_k, 1)),
+    };
+
+    // Compute block_m_info (mirrors m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl).
+    int64_t block_m_info_size = (num_groups + ceil_div(m + 1 - num_groups, block_m)) * 4;
+    at::Tensor block_m_info =
+        at::empty({block_m_info_size}, at::TensorOptions().dtype(at::kInt).device(m_rows.device()));
+    int32_t* layout_info = m_rows.data_ptr<int32_t>();
+    if (num_groups >= 128) {
+        uint32_t block_size = std::max(32, next_power_of_two(num_groups));
+        auto compute_block_info_args = ComputeBlockInfoKernelRuntime::Args{
+            .launch_attr_args = {reinterpret_cast<const uint32_t*>(m_rows.data_ptr<int32_t>()),
+                                 static_cast<uint32_t>(num_groups),
+                                 reinterpret_cast<uint32_t*>(block_m_info.data_ptr<int32_t>())},
+            .launch_args = {1, block_size, 0},
+        };
+        const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
+        const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
+        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        layout_info = block_m_info.data_ptr<int32_t>();
+    }
+
+    TORCH_CHECK(device_runtime->get_prop()->cooperativeLaunch,
+                "fc2 atomic combine requires cooperative launch");
+    const int num_cus = std::min(
+        num_sms_new, std::min(get_num_sms(), device_runtime->get_tensor_cu_count()));
+    dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
+
+    cutlass::KernelHardwareInfo hw_info;
+    hw_info.device_id = lhs.get_device();
+    hw_info.cu_count = num_cus;
+
+    MGroupedFP4Fc2CombineRuntime::Args args{};
+    args.launch_info = {block_m, block_n, block_k, warp_m, warp_n, num_groups, num_stages,
+                        n, k, n_expand, overlap_prologue, MGroupedFP4Fc2CombineRuntime::kKernelName};
+    args.launch_args = {dim3(num_cus), block, smem_size};
+    auto& params = args.kernel_params;
+    params.mode = cutlass::gemm::GemmUniversalMode::kGemm;
+    params.problem_shape = {m, n, k, 1};
+    params.collective_mainloop_params = mainloop_params;
+    params.collective_epilogue_params = epilogue_params;
+    params.hw_info = hw_info;
+    params.scheduler = TileSchedulerArguments(static_cast<uint32_t>(m), layout_info);
+    params.workspace = nullptr;
+    params.signal = nullptr;
+
+    const auto& runtime = compiler->build_cached<MGroupedFP4Fc2CombineRuntime>(
+        MGroupedFP4Fc2CombineRuntime::kKernelName, args);
+    const auto& kernel = runtime->kernel;
+
+    const int blocks_per_cu = MGroupedFP4Fc2CombineRuntime::get_max_active_blocks_per_cu(kernel, args.launch_args);
+    args.launch_args.grid_dim.x = num_cus * blocks_per_cu;
+
+    DgProfParam dg_prof_params;
+    if (deep_gemm::profiling_enabled()) {
+        dg_prof_params.set_params(kGemmType, false, std::string("fp4"), num_groups, m, n, k * 2, expected_m,
+                                  m_rows.data_ptr<int32_t>(), current_stream());
+        dg_prof_params.add_params("epilogue_type", std::string("Fc2AtomicCombine"));
+    }
+    {
+        auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
+        if (!layout_ready_event.is_none()) {
+            layout_ready_event.attr("record")();
+        }
+        MGroupedFP4Fc2CombineRuntime::launch(runtime, args);
+    }
+
+    char* pEnv_params = std::getenv("show_log");
+    if (pEnv_params && isdigit(*pEnv_params)) {
+        printf("[GroupedNoPad-FP4-Fc2Combine:]\n");
+        printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
+        printf("num_cus:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_cus, blocks_per_cu,
+               args.launch_args.grid_dim.x);
+        printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d, n_expand:%d\n",
+               block_m, block_n, block_k, expected_m, warp_m, warp_n, block_k, num_stages, n_expand);
+        printf("kernel_strategy:%s, smem:%d\n", overlap_prologue ? "OverlapPrologue" : "Default", smem_size);
+    }
 }
 
 } // namespace deep_gemm
