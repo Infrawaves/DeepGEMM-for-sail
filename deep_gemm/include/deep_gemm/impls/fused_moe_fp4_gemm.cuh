@@ -393,7 +393,7 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
     TileScheduler deep_scheduler(args.aligned_num_m_blocks, args.expert_ids_and_cumsum);
     // With no activation scratch the next A and B prefixes can both stay
     // in flight. A rotates forward even when the retained B ring reverses.
-    constexpr bool kCarry = kRegisterEpilogue && kEnableBReuse && kAligned &&
+    constexpr bool kCarry = kEnableBReuse && kAligned &&
                             kNumStages == 3 && kNumKBlocks > kNumStages;
     Fp4FusedPipeline<kNumKBlocks, kNumStages> b_pipeline;
     int a_start = 0;
