@@ -1,6 +1,7 @@
 #pragma once
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-attributes"
+#include <type_traits>
 #include <cutlass/cutlass.h>
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/math.cuh>
@@ -147,7 +148,8 @@ class DeepGemmUniversal <
 
   // Kernel level shared memory storage
   struct SharedStorage {
-    // Mainloop and epilogue don't use smem concurrently since kernel is non-persistent, so we can use a union
+    // Cross-task prefetch keeps the next inputs live through the epilogue.
+    // Only an epilogue with empty shared storage can overlap those loads.
     union SharedTensorStorage {
       using MainloopSharedStorage = typename CollectiveMainloop::SharedStorage;
       using EpilogueSharedStorage = typename CollectiveEpilogue::SharedStorage;
@@ -344,32 +346,50 @@ class DeepGemmUniversal <
     int thread_idx = int(threadIdx.x);
     auto blk_shape = TileShape{};                                                                // (BLK_M,BLK_N,BLK_K)
 
+    // Fragment 0 is prefetched across the last N tile's epilogue.
+    // Keep the operand and scale fragments alive across scheduler iterations.
+    using SmemLayoutA = typename CollectiveMainloop::SmemLayoutA;
+    using SmemLayoutB = typename CollectiveMainloop::SmemLayoutB;
+    Tensor sA = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_a.data()), SmemLayoutA{}); // (BLK_M,BLK_K,PIPE)
+    Tensor sB = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_b.data()), SmemLayoutB{}); // (BLK_N,BLK_K,PIPE)
+
+    TiledMma tiled_mma;
+    auto thr_mma = tiled_mma.get_thread_slice(thread_idx);
+    Tensor tCrA = thr_mma.partition_fragment_A(sA(_,_,0));                     // (MMA,MMA_M,MMA_K)
+    Tensor tCrB = thr_mma.partition_fragment_B(sB(_,_,0));                     // (MMA,MMA_N,MMA_K)
+
+    // A scale load covers up to four MMA iterations along M (SFA) or N (SFB).
+    constexpr auto warp_iter_num_sfa = size<1>(tCrA);
+    constexpr auto block_iter_num_sfa = size<2>(tCrA);
+    constexpr int ldmat_iter_num_sfa = cute::ceil_div(warp_iter_num_sfa, Int<4>{});
+    Tensor tCrSFA = make_tensor<uint32_t>(Shape<Int<1>, Int<ldmat_iter_num_sfa>, Int<block_iter_num_sfa>>{});
+    constexpr auto warp_iter_num_sfb = size<1>(tCrB);
+    constexpr auto block_iter_num_sfb = size<2>(tCrB);
+    constexpr int ldmat_iter_num_sfb = cute::ceil_div(warp_iter_num_sfb, Int<4>{});
+    Tensor tCrSFB = make_tensor<uint32_t>(Shape<Int<1>, Int<ldmat_iter_num_sfb>, Int<block_iter_num_sfb>>{});
+
     uint32_t m_block_idx, n_block_idx;
+    auto mainloop_params = [&](uint32_t M) {
+      return MainloopParams{
+        {M, N, K},
+        params.mainloop.ptr_A + deep_scheduler.curr_offset_a(), params.mainloop.dA,
+        params.mainloop.ptr_B + deep_scheduler.curr_offset_b(m_block_idx), params.mainloop.dB,
+        params.mainloop.ptr_scale_A + deep_scheduler.curr_offset_mxfp4_scalea(), params.mainloop.dSFA,
+        params.mainloop.ptr_scale_B + deep_scheduler.curr_offset_mxfp4_scaleb(m_block_idx), params.mainloop.dSFB
+      };
+    };
+
+    bool has_work = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
     #pragma clang loop licm(disable)
-    while (deep_scheduler.fetch_next_work(m_block_idx, n_block_idx)) {
+    while (has_work) {
       auto m_coord = m_block_idx;
       auto n_coord = n_block_idx * N_EXPAND;
       auto l_coord = 0;
 
       uint32_t M = deep_scheduler.curr_problem_m();
-
       auto problem_shape_MNKL = ProblemShape{M, N, K, L};
-
-      auto offset_a = deep_scheduler.curr_offset_a();
-      auto offset_b = deep_scheduler.curr_offset_b(m_block_idx);
-      auto offset_scalea = deep_scheduler.curr_offset_mxfp4_scalea();
-      auto offset_scaleb = deep_scheduler.curr_offset_mxfp4_scaleb(m_block_idx);
-      const ElementA* ptr_A = reinterpret_cast<const ElementA*>(params.mainloop.ptr_A) + offset_a;
-      const ElementB* ptr_B = reinterpret_cast<const ElementB*>(params.mainloop.ptr_B) + offset_b;
-      const ElementSFA* ptr_scale_A = reinterpret_cast<const ElementSFA*>(params.mainloop.ptr_scale_A) + offset_scalea;
-      const ElementSFB* ptr_scale_B = reinterpret_cast<const ElementSFB*>(params.mainloop.ptr_scale_B) + offset_scaleb;
-
       auto blk_coord_mnkl = make_coord(m_coord, n_coord, _, l_coord);
-      // update actual global ptr offset
-      MainloopParams update_params = {
-        {M, N, K}, ptr_A, params.mainloop.dA, ptr_B, params.mainloop.dB,
-        ptr_scale_A, params.mainloop.dSFA, ptr_scale_B, params.mainloop.dSFB
-      };
+      MainloopParams update_params = mainloop_params(M);
       CollectiveMainloop collective_mma(update_params, problem_shape_MNKL);
       auto load_inputs = collective_mma.load_init(problem_shape_MNKL, blk_coord_mnkl, update_params);
 
@@ -383,18 +403,11 @@ class DeepGemmUniversal <
       auto k_residue   = K - size<1>(gA) * size<2>(gA);                                        // K - BLK_K * k_coord_max
       auto residue_mnk = make_tuple(m_max_coord, n_max_coord, k_residue);
 
-      // Allocate the tiled_mma and the accumulators for the (M,N) blk_shape
-      TiledMma tiled_mma;
       Tensor accumulators = partition_fragment_C(tiled_mma, take<0,2>(blk_shape)); // (MMA,MMA_M,MMA_N)
-
-      auto k_tile_iter  = 0;
-      int  k_tile_count = size<2>(gA);
 
       using FrgTensorC = decltype(accumulators);
       FrgTensorC& accum = accumulators;
 
-      using SmemLayoutA = typename CollectiveMainloop::SmemLayoutA;
-      using SmemLayoutB = typename CollectiveMainloop::SmemLayoutB;
       using GmemTiledCopyA = typename CollectiveMainloop::GmemTiledCopyA;
       using GmemTiledCopyB = typename CollectiveMainloop::GmemTiledCopyB;
       using SmemCopyAtomA = typename CollectiveMainloop::SmemCopyAtomA;
@@ -404,10 +417,6 @@ class DeepGemmUniversal <
 
       GmemTiledCopyA& gmem_tiled_copy_A = collective_mma.gmem_tiled_copy_A;
       GmemTiledCopyB& gmem_tiled_copy_B = collective_mma.gmem_tiled_copy_B;
-
-      // Construct shared memory tiles
-      Tensor sA = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_a.data()), SmemLayoutA{}); // (BLK_M,BLK_K,PIPE)
-      Tensor sB = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_b.data()), SmemLayoutB{}); // (BLK_N,BLK_K,PIPE)
 
       CUTE_STATIC_ASSERT_V(size<0>(gA) == size<0>(sA));                          // BLK_M
       CUTE_STATIC_ASSERT_V(size<1>(gA) == size<1>(sA));                          // BLK_K
@@ -448,11 +457,6 @@ class DeepGemmUniversal <
       Tensor tSFBgSFB = gmem_thr_copy_SFB.partition_S(gSFB);
       Tensor tSFBsSFB = gmem_thr_copy_SFB.partition_D(sSFB);
 
-      // Tile MMA compute thread partitions and allocate accumulators
-      auto thr_mma = tiled_mma.get_thread_slice(thread_idx);
-      Tensor tCrA = thr_mma.partition_fragment_A(sA(_,_,0));                     // (MMA,MMA_M,MMA_K)
-      Tensor tCrB = thr_mma.partition_fragment_B(sB(_,_,0));                     // (MMA,MMA_N,MMA_K)
-
       CUTE_STATIC_ASSERT_V(size<1>(tCrA) == size<1>(accum));                     // MMA_M
       CUTE_STATIC_ASSERT_V(size<1>(tCrB) == size<2>(accum));                     // MMA_N
       CUTE_STATIC_ASSERT_V(size<2>(tCrA) == size<2>(tCrB));                      // MMA_K
@@ -480,9 +484,7 @@ class DeepGemmUniversal <
       CUTE_STATIC_ASSERT_V(size<2>(tCsB) == size<2>(tCrB_copy_view));            // CPY_K
 
       // ========= fp4 scale smem tiledCopy =========
-      // create rSFA refer to tCsA/tCrA
-      constexpr auto warp_iter_num_sfa = size<1>(tCsA);
-      constexpr auto block_iter_num_sfa = size<2>(tCsA);
+      // Scale addresses follow the M and N strides of the operand copy views.
       constexpr auto warp_iter_stride_sfa = [&]() constexpr {
         if constexpr (cute::is_scaled_basis<decltype(stride<1>(tCsA))>::value) {
           return stride<1>(tCsA).value();
@@ -490,12 +492,7 @@ class DeepGemmUniversal <
           return stride<1>(tCsA);
         }
       }();
-      constexpr int ldmat_iter_num_sfa = cute::ceil_div(warp_iter_num_sfa, Int<4>{});
-      Tensor tCrSFA = make_tensor<uint32_t>(Shape<Int<1>, Int<ldmat_iter_num_sfa>, Int<block_iter_num_sfa>>{});
       static_assert(warp_iter_num_sfa <= 4, "warp_iter_num_sfa > 4 is not valid now.");
-      // create rSFB refer to tCsB/tCrB
-      constexpr auto warp_iter_num_sfb = size<1>(tCsB);
-      constexpr auto block_iter_num_sfb = size<2>(tCsB);
       constexpr auto warp_iter_stride_sfb = [&]() constexpr {
         if constexpr (cute::is_scaled_basis<decltype(stride<1>(tCsB))>::value) {
           return stride<1>(tCsB).value();
@@ -503,8 +500,6 @@ class DeepGemmUniversal <
           return stride<1>(tCsB);
         }
       }();
-      constexpr int ldmat_iter_num_sfb = cute::ceil_div(warp_iter_num_sfb, Int<4>{});
-      Tensor tCrSFB = make_tensor<uint32_t>(Shape<Int<1>, Int<ldmat_iter_num_sfb>, Int<block_iter_num_sfb>>{});
       static_assert(warp_iter_num_sfb <= 4, "warp_iter_num_sfb > 4 is not valid now.");
 
       auto copy_to_tsm = [&](int k_pipe_write, int k_idx, int warp_idx) {
@@ -521,26 +516,36 @@ class DeepGemmUniversal <
         }
       };
 
-      int n_tile_iter = 0;
+      // One K tile per stage brings the ring back to slot 0 after each N tile.
+      // Keep A/SFA in place and replace only B/SFB until the last N tile.
       constexpr int K_TILE_COUNT = (K + BlockK - 1) / BlockK;
-
-      // Prologue, Start async loads for all pipes but the last
-      CUTLASS_PRAGMA_UNROLL
-      for (int k_pipe = 0; k_pipe < Stages; ++k_pipe) {
-        if (k_tile_iter >= K_TILE_COUNT) {
-          ++n_tile_iter;
-          if (n_tile_iter < N_EXPAND) {
-            tBgB.data() = tBgB.data() + K * BlockN;
-            // gSFB is N-Major
-            tSFBgSFB.data() = tSFBgSFB.data() + BlockN;
+      constexpr auto K_BLOCK_MAX = size<2>(tCrA_copy_view);
+      constexpr bool kCarry = TileScheduler::GEMM_TYPE == GemmType::MGroupedNoPad &&
+                              N_EXPAND > 1 && K_TILE_COUNT == Stages &&
+                              K_BLOCK_MAX > 1 && !hasBias_ &&
+                              std::is_empty<typename CollectiveEpilogue::SharedStorage>::value;
+      int k_tile_iter = 0;
+      int n_tile_iter = 0;
+      // With carry, only the first task needs the SMEM and register prologues.
+      const bool preloaded = kCarry && deep_scheduler.current_iter > 1;
+      if (!preloaded) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int k_pipe = 0; k_pipe < Stages; ++k_pipe) {
+          if (k_tile_iter >= K_TILE_COUNT) {
+            ++n_tile_iter;
+            if (n_tile_iter < N_EXPAND) {
+              tBgB.data() = tBgB.data() + K * BlockN;
+              // gSFB is N-Major
+              tSFBgSFB.data() = tSFBgSFB.data() + BlockN;
+            }
+            k_tile_iter = 0;
           }
-          k_tile_iter = 0;
+          if (n_tile_iter < N_EXPAND) {
+            copy_to_tsm(k_pipe, k_tile_iter, warp_idx);
+          }
+          ++k_tile_iter;
+          cp_async_fence();
         }
-        if (n_tile_iter < N_EXPAND) {
-          copy_to_tsm(k_pipe, k_tile_iter, warp_idx);
-        }
-        ++k_tile_iter;
-        cp_async_fence();
       }
 
       // Current pipe index in smem to read from
@@ -551,24 +556,37 @@ class DeepGemmUniversal <
       Tensor tCsA_p = tCsA(_,_,_,smem_pipe_read);
       Tensor tCsB_p = tCsB(_,_,_,smem_pipe_read);
 
-      // Size of the register pipeline
-      auto K_BLOCK_MAX = size<2>(tCrA_copy_view);
-
       // tsm->vreg prefetch
       int base_offset_sfa = 0;
       int base_offset_sfb = 0;
       CollectiveMainloop::cal_ldmat_offset(base_offset_sfa, SmemLayoutSFA{}, lane_idx, warp_m_idx, Int<warp_iter_num_sfa>{}, Int<warp_iter_stride_sfa>{});
       CollectiveMainloop::cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
-      cp_async_wait<Stages - 1>();
-      __syncthreads();
-      copy(smem_tiled_copy_A, tCsA_p(_,_,_0{}), tCrA_copy_view(_,_,_0{}));
-      copy(smem_tiled_copy_B, tCsB_p(_,_,_0{}), tCrB_copy_view(_,_,_0{}));
-      CollectiveMainloop::sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, 0);
-      CollectiveMainloop::sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, 0);
-      CUTLASS_PRAGMA_NO_UNROLL
-      for (int n_iter = 0; n_iter < N_EXPAND; n_iter++) {
+      if (!preloaded) {
+        cp_async_wait<Stages - 1>();
+        __syncthreads();
+        copy(smem_tiled_copy_A, tCsA_p(_,_,_0{}), tCrA_copy_view(_,_,_0{}));
+        copy(smem_tiled_copy_B, tCsB_p(_,_,_0{}), tCrB_copy_view(_,_,_0{}));
+        CollectiveMainloop::sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, 0);
+        CollectiveMainloop::sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, 0);
+      }
+
+      // Save the current output before advancing the scheduler.
+      auto params_epilogue_local = params.epilogue;
+      params_epilogue_local.ptr_D += deep_scheduler.curr_offset_c();
+      if constexpr (hasBias_) {
+        params_epilogue_local.ptr_Bias += deep_scheduler.curr_offset_mxfp4_c();
+      }
+
+      // HGCC 2.2.0 can crash in register pressure analysis if this lambda is outlined.
+      auto process_n_tile = [&](int n_iter, auto if_last_n_tile) __attribute__((always_inline)) {
         clear(accum);
         auto blk_coord_mnkl = make_coord(m_coord, n_coord + n_iter, _, l_coord);
+
+        if constexpr (kCarry && !if_last_n_tile) {
+          // The current B is already in SMEM. Point the two AIU loads at the next N tile.
+          tBgB.data() = tBgB.data() + K * BlockN;
+          tSFBgSFB.data() = tSFBgSFB.data() + BlockN;
+        }
 
         CUTLASS_PRAGMA_NO_UNROLL
         for (int k_iter = 0; k_iter < K_TILE_COUNT; k_iter++) {
@@ -576,32 +594,56 @@ class DeepGemmUniversal <
           // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
           for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block) {
             if constexpr (k_block == K_BLOCK_MAX - 1) {
-              if (k_tile_iter >= K_TILE_COUNT) {
-                if (n_tile_iter < N_EXPAND - 1) {
-                  tBgB.data() = tBgB.data() + K * BlockN;
-                  // gSFB is N-Major
-                  tSFBgSFB.data() = tSFBgSFB.data() + BlockN;
-                }
-                ++n_tile_iter;
-                k_tile_iter = 0;
-              }
-              if (n_tile_iter < N_EXPAND) {
+              if constexpr (kCarry) {
+                // Wait before committing the refill. Only the Stages - 2 groups
+                // newer than the next read slot may still be pending.
+                // The same barrier releases the current slot for reuse.
+                cp_async_wait<Stages - 2>();
                 __syncthreads();
-                copy_to_tsm(smem_pipe_write, k_tile_iter, warp_idx);
+                if constexpr (if_last_n_tile) {
+                  if (has_work) copy_to_tsm(smem_pipe_write, k_iter, warp_idx);
+                } else {
+                  if (warp_idx == (SplitAIU ? 1 : 0)) {
+                    copy(gmem_tiled_copy_B, tBgB(_,_,_,k_iter), tBsB(_,_,_,smem_pipe_write));
+                  }
+                  if (warp_idx == AIU_SFB_WARP) {
+                    copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_iter), tSFBsSFB(_,_,_,smem_pipe_write));
+                  }
+                }
+              } else {
+                if (k_tile_iter >= K_TILE_COUNT) {
+                  if (n_tile_iter < N_EXPAND - 1) {
+                    tBgB.data() = tBgB.data() + K * BlockN;
+                    // gSFB is N-Major
+                    tSFBgSFB.data() = tSFBgSFB.data() + BlockN;
+                  }
+                  ++n_tile_iter;
+                  k_tile_iter = 0;
+                }
+                if (n_tile_iter < N_EXPAND) {
+                  __syncthreads();
+                  copy_to_tsm(smem_pipe_write, k_tile_iter, warp_idx);
+                }
+                ++k_tile_iter;
               }
+              // Commit even an empty group to keep the wait distance identical on every warp.
               cp_async_fence();
-              ++k_tile_iter;
               ++smem_pipe_read;
               smem_pipe_read = (smem_pipe_read == Stages) ? 0 : smem_pipe_read;
               tCsA_p = tCsA(_,_,_,smem_pipe_read);
               tCsB_p = tCsB(_,_,_,smem_pipe_read);
               if constexpr (K_BLOCK_MAX > 1) {
-                cp_async_wait<Stages - 1>();
-                __syncthreads();
-                copy(smem_tiled_copy_A, tCsA_p(_,_,_0{}), tCrA_copy_view(_,_,_0{}));
-                copy(smem_tiled_copy_B, tCsB_p(_,_,_0{}), tCrB_copy_view(_,_,_0{}));
-                CollectiveMainloop::sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, smem_pipe_read);
-                CollectiveMainloop::sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, smem_pipe_read);
+                if constexpr (!kCarry) {
+                  cp_async_wait<Stages - 1>();
+                  __syncthreads();
+                }
+                // Skip the wraparound read only at the final K of the final task's last N tile.
+                if (!if_last_n_tile || has_work || k_iter + 1 < K_TILE_COUNT) {
+                  copy(smem_tiled_copy_A, tCsA_p(_,_,_0{}), tCrA_copy_view(_,_,_0{}));
+                  copy(smem_tiled_copy_B, tCsB_p(_,_,_0{}), tCrB_copy_view(_,_,_0{}));
+                  CollectiveMainloop::sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, smem_pipe_read);
+                  CollectiveMainloop::sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, smem_pipe_read);
+                }
               }
               smem_pipe_write = smem_pipe_read;
             } else {
@@ -626,11 +668,6 @@ class DeepGemmUniversal <
             }
           });
         }
-        auto params_epilogue_local = params.epilogue;
-        params_epilogue_local.ptr_D += deep_scheduler.curr_offset_c();
-        if constexpr (hasBias_) {
-          params_epilogue_local.ptr_Bias += deep_scheduler.curr_offset_mxfp4_c();
-        }
         // Epilogue and write to gD
         CollectiveEpilogue epilogue{params_epilogue_local, shared_storage.tensors.epilogue};
         epilogue(
@@ -643,6 +680,31 @@ class DeepGemmUniversal <
           thread_idx,
           (char*)&shared_storage.tensors.epilogue
         );
+      };
+
+      CUTLASS_PRAGMA_NO_UNROLL
+      for (int n_iter = 0; n_iter < (kCarry ? N_EXPAND - 1 : N_EXPAND); ++n_iter) {
+        process_n_tile(n_iter, Int<0>{});
+      }
+      // With carry, advance before the last N tile. Its MMA and stores still
+      // use the current task's saved coordinates, but the loads use the next task.
+      has_work = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
+      if constexpr (kCarry) {
+        if (has_work) {
+          // The next expert can have a different M, so refresh the AIU descriptors as well as the pointers.
+          uint32_t next_m = deep_scheduler.curr_problem_m();
+          auto next_problem = ProblemShape{next_m, N, K, L};
+          auto next_coord = make_coord(m_block_idx, n_block_idx * N_EXPAND, _, l_coord);
+          auto next_params = mainloop_params(next_m);
+          collective_mma = CollectiveMainloop(next_params, next_problem);
+          auto next_inputs = collective_mma.load_init(next_problem, next_coord, next_params);
+          tAgA.data() = gmem_thr_copy_A.partition_S(get<0>(next_inputs)).data();
+          tBgB.data() = gmem_thr_copy_B.partition_S(get<1>(next_inputs)).data();
+          tSFAgSFA.data() = gmem_thr_copy_SFA.partition_S(get<2>(next_inputs)).data();
+          tSFBgSFB.data() = gmem_thr_copy_SFB.partition_S(get<3>(next_inputs)).data();
+        }
+        process_n_tile(N_EXPAND - 1, Int<1>{});
+        if (!has_work) cp_async_wait<0>();
       }
     }
   }
