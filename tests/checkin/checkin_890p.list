@@ -352,6 +352,9 @@ GroupedNoPad,data_type:fp4,groups:4,m:2048,n:128,k:512,distribution:uniform,swiz
 # Four N tiles per task. Packed K=192 fills three BK64 stages in both NoPad schedulers.
 GroupedNoPad,data_type:fp4,groups:4,m:8192,n:3584,k:384,distribution:uniform
 GroupedNoPad,data_type:fp4,groups:128,m:16384,n:3584,k:384,distribution:uniform,swizzle_b:1
+# Small M selects two BK128 stages. Packed K=192 has a partial second tile, K=128 falls back.
+GroupedNoPad,data_type:fp4,groups:128,m:4096,n:3584,k:384,distribution:uniform,swizzle_b:1
+GroupedNoPad,data_type:fp4,groups:128,m:4096,n:3584,k:256,distribution:uniform,swizzle_b:1
 
 # --- GroupedNoPad / w4a16 ---
 GroupedNoPad,data_type:w4a16,groups:384,m:3072,n:512,k:7168,quant_type:group,group_size:32
