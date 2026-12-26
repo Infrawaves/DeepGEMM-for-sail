@@ -393,8 +393,8 @@ using CollectiveEpilogueDefault = typename cutlass::platform::conditional<
     >::type
 >::type;
 
-// B-swizzled epilogue: atom-local permuted b64 stores for offline-swizzled weights.
-// Host guarantees kSwizzleB is only set with Default epilogue, no bias, even N.
+// The swizzled epilogue restores natural column order with b64 or paired b128 stores.
+// The host requires the default epilogue, no bias and N divisible by 16.
 using CollectiveEpilogue = typename cutlass::platform::conditional<
     kSwizzleB,
     cutlass::epilogue::collective::CollectiveEpilogueNoTsmBSwizzled<CollectiveEpilogueNoTsm>,

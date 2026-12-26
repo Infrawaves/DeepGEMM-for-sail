@@ -236,7 +236,19 @@ the CU budget is divisible by the number of N tiles. Consecutive tiles of
 one expert alternate K direction, which can affect FP32 rounding. The
 aligned three-stage SiTU path also prefetches A/SFA in consumption order.
 
-The grouped FP4 GEMMs (`nopad` and `masked`) support an optional **B-swizzled epilogue** (`swizzle_b=True`) that halves store requests via coalesced b64 writes. Preprocess weights with `preprocess_weights_and_scales(mode=MXFP4, fuse_activation=False, weight=w, weight_scale=s, swizzle_b=True)`, then pass `swizzle_b=True` to every GEMM call consuming those weights. Requires N%16==0, no bias, no fused epilogue. Stacks with OverlapPrologue.
+The grouped FP4 GEMMs (`nopad` and `masked`) support an optional **B-swizzled epilogue**
+with vectorized BF16 stores. It requires `N % 16 == 0`, an 8-byte aligned output,
+no bias and no fused epilogue. It also works with OverlapPrologue.
+
+Preprocess both weights and scales with
+`preprocess_weights_and_scales(PreprocessMode.MXFP4, False, w, s, swizzle_b=True)`.
+Pass `swizzle_b=True` to every GEMM consuming them. Regenerate both tensors from
+the originals when upgrading from the 16-column layout.
+
+When N is divisible by 64, preprocessing pairs four 16-column atoms into two
+pairs. Tiles with two warps along N, complete 64-column groups and a 16-byte
+aligned output can write b128. Other tiles write b64 using the same preprocessed
+weights. Both paths restore the original output column order.
 
 #### K-grouped GEMMs (contiguous layout)
 
