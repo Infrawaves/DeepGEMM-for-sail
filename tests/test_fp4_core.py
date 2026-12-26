@@ -131,6 +131,33 @@ def test_mxfp4_preprocessing(check_accuracy=True):
                         assert result.dtype == expected.dtype and result.shape == expected.shape
                         if check_accuracy:
                             assert result.stride() == expected.stride() and torch.equal(result.cpu(), expected)
+        # N=80 keeps the 16-column layout for the whole tensor. N=128 spans two 64-column groups.
+        for n in (80, 128):
+            rows = torch.arange(n, device=device, dtype=torch.uint8).view(1, n, 1)
+            # 64 packed bytes hold 128 FP4 values and four E8M0 scales. Tag each K group separately.
+            weight = rows.repeat(1, 1, 64)
+            scale = rows + torch.arange(100, 104, device=device, dtype=torch.uint8)
+            w, sf = preprocess_weights_and_scales(PreprocessMode.MXFP4, False, weight, scale, swizzle_b=True)
+            if not check_accuracy:
+                continue
+
+            # Derive the logical output column from the packed row, independently of index_select.
+            # In a 16-column atom each lane owns two adjacent values in each 8-column half.
+            idx = torch.arange(n)
+            atom = idx // 16 * 16
+            lane = idx % 8 // 2
+            pair = idx % 16 // 8 * 2 + idx % 2
+            if n % 64 == 0:
+                # Atoms 0/2 share the first 32 columns and 1/3 share the second 32.
+                # Each lane gets eight columns, four from each atom in the pair.
+                col = atom // 64 * 64 + atom // 16 % 2 * 32 + atom // 32 % 2 * 4 + lane * 8 + pair
+            else:
+                col = atom + lane * 4 + pair
+            assert torch.equal(w.cpu(), weight.cpu()[:, col])
+            # Four scale bytes become two uint16 values per row, with N contiguous.
+            assert sf.dtype == torch.uint16 and sf.shape == (1, n, 2)
+            assert sf.stride(-2) == 1 and sf.stride(-1) == n
+            assert torch.equal(sf.cpu().contiguous().view(torch.uint8), scale.cpu()[:, col])
         try:
             preprocess_weights_and_scales(PreprocessMode.MXFP4, False)
         except RuntimeError:
