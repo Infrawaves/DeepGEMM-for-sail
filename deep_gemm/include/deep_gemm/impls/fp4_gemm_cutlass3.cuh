@@ -1,6 +1,7 @@
 #pragma once
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-attributes"
+#include <type_traits>
 #include <cutlass/cutlass.h>
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/math.cuh>
@@ -521,10 +522,17 @@ class DeepGemmUniversal <
         }
       };
 
-      int n_tile_iter = 0;
+      // One K tile per stage brings the ring back to slot 0 after each N tile.
+      // Keep A/SFA in place and replace only B/SFB until the last N tile.
       constexpr int K_TILE_COUNT = (K + BlockK - 1) / BlockK;
+      constexpr auto K_BLOCK_MAX = size<2>(tCrA_copy_view);
+      constexpr bool kReuseA = TileScheduler::GEMM_TYPE == GemmType::MGroupedNoPad &&
+                               N_EXPAND > 1 && K_TILE_COUNT == Stages &&
+                               K_BLOCK_MAX > 1 && !hasBias_ &&
+                               std::is_empty<typename CollectiveEpilogue::SharedStorage>::value;
+      int n_tile_iter = 0;
 
-      // Prologue, Start async loads for all pipes but the last
+      // Load A/SFA and B/SFB for the first N tile before entering the mainloop.
       CUTLASS_PRAGMA_UNROLL
       for (int k_pipe = 0; k_pipe < Stages; ++k_pipe) {
         if (k_tile_iter >= K_TILE_COUNT) {
@@ -550,9 +558,6 @@ class DeepGemmUniversal <
 
       Tensor tCsA_p = tCsA(_,_,_,smem_pipe_read);
       Tensor tCsB_p = tCsB(_,_,_,smem_pipe_read);
-
-      // Size of the register pipeline
-      auto K_BLOCK_MAX = size<2>(tCrA_copy_view);
 
       // tsm->vreg prefetch
       int base_offset_sfa = 0;
@@ -587,7 +592,16 @@ class DeepGemmUniversal <
               }
               if (n_tile_iter < N_EXPAND) {
                 __syncthreads();
-                copy_to_tsm(smem_pipe_write, k_tile_iter, warp_idx);
+                if constexpr (kReuseA) {
+                  if (warp_idx == (SplitAIU ? 1 : 0)) {
+                    copy(gmem_tiled_copy_B, tBgB(_,_,_,k_iter), tBsB(_,_,_,smem_pipe_write));
+                  }
+                  if (warp_idx == AIU_SFB_WARP) {
+                    copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_iter), tSFBsSFB(_,_,_,smem_pipe_write));
+                  }
+                } else {
+                  copy_to_tsm(smem_pipe_write, k_tile_iter, warp_idx);
+                }
               }
               cp_async_fence();
               ++k_tile_iter;
