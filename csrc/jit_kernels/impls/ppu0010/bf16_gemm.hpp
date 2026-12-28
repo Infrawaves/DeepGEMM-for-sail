@@ -573,12 +573,13 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
 
 // LaunchRuntime caches a single include hash per Derived runtime. Keep the
 // specialized include graph separate from the unchanged legacy BF16 runtime.
-// Only N/K/stages are compile-time; M stays runtime so varying prefill sizes
-// share one kernel per (N, K, stages).
+// Varying prefill lengths share one kernel per (N, K, stages, cp_size).
 template <bool RowBias>
 class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime<RowBias>> {
 public:
-    using Args = PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args;
+    struct Args : PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args {
+        int cp_size = 1;
+    };
     struct Params {
         const cutlass::bfloat16_t *a, *b;
         cutlass::bfloat16_t* d;
@@ -587,12 +588,14 @@ public:
     };
     static auto compile_key(const Args& args) {
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
-            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages);
+            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages, args.cp_size);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/{5}.cuh>
-using Kernel = deep_gemm::{8}<{0}, {1}, {2}>;
+template <int WarpM, bool DoubleBuffered>
+using Store = deep_gemm::BufferedBf16Store<WarpM, DoubleBuffered, {9}>;
+using Kernel = deep_gemm::{8}<{0}, {1}, {2}{10}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 __global__ void {3}(typename Kernel::Params params{6}) {{
@@ -607,7 +610,7 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
             args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params),
             RowBias ? "bf16_bias_buffered" : "bf16_buffered_output",
             RowBias ? ", const cutlass::bfloat16_t* bias" : "", RowBias ? ", bias" : "",
-            RowBias ? "BufferedBf16BiasKernel" : "BufferedBf16Kernel");
+            RowBias ? "BufferedBf16BiasKernel" : "BufferedBf16Kernel", args.cp_size, RowBias ? "" : ", Store");
     }
 };
 
@@ -1664,7 +1667,7 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
 template <bool RowBias = false>
 [[gnu::noinline]] static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b,
         const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs,
-        const cutlass::bfloat16_t* row_bias = nullptr) {
+        const cutlass::bfloat16_t* row_bias = nullptr, int cp_size = 1) {
     if (configs.has_value() ||
         (reinterpret_cast<uintptr_t>(a.data_ptr()) | reinterpret_cast<uintptr_t>(b.data_ptr()) |
          reinterpret_cast<uintptr_t>(d.data_ptr())) % 16 != 0 ||
@@ -1681,6 +1684,8 @@ template <bool RowBias = false>
         "ppu0015_bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
     args.kernel_params.problem_shape = {m,n,k,1};
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
+    args.cp_size = cp_size;
+    if (cp_size > 1) args.launch_info.kernel_name += fmt::format("_cp{}", cp_size);
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;
     const auto stream = current_stream();

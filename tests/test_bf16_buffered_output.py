@@ -268,6 +268,32 @@ def test_buffered_policy_compile_time_assertions(tmp_path):
                     str(source)], check=True)
 
 
+@pytest.mark.parametrize('m,n,k,cp_size', [
+    (8, 264, 192, 8), (261, 264, 192, 3),
+    (264, 264, 192, 1), (264, 264, 192, 2), (264, 264, 192, 4), (264, 264, 192, 8),
+    (2048, 6288, 7168, 16), (2048, 6288, 7168, 8), (16384, 6288, 7168, 8),
+])
+def test_interleaved(m, n, k, cp_size):
+    # Small integers make the result independent of FP32 reduction order.
+    a, b = inputs(n, k, m=m)
+    a.sign_()
+    b.sign_()
+    storage, d = output(n, m=m)
+    dg.bf16_gemm_nt_interleaved(a, b, d, cp_size)
+    ref = (a.float() @ b.float().T).bfloat16()
+    expected = ref.view(cp_size, m // cp_size, n).transpose(0, 1)
+    torch.testing.assert_close(d.view(m // cp_size, cp_size, n), expected, rtol=0, atol=0)
+    assert (storage[:64] == -123).all() and (storage[-64:] == -123).all()
+
+
+@pytest.mark.parametrize('m,cp_size', [(0, 8), (7, 8), (8, 3), (8, 0), (8, -1)])
+def test_interleaved_rejects_invalid_shards(m, cp_size):
+    a, b = inputs(256, 256, m=m)
+    _, d = output(256, m=m)
+    with pytest.raises(RuntimeError, match='cp_size'):
+        dg.bf16_gemm_nt_interleaved(a, b, d, cp_size)
+
+
 if __name__ == '__main__':
     torch.backends.cuda.matmul.allow_tf32 = False
     dg.set_num_sms(39)
