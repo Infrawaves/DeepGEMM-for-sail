@@ -103,9 +103,8 @@ static void require_bf16_transpose_support(acArch_t arch) {
     TORCH_CHECK(arch == AC_PPU0015, "BF16 NN, TN and TT require PPU1.5");
 }
 
-void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
-                  const std::optional<torch::Tensor>& c, const std::string& compiled_dims,
-                  std::optional<ConfigTuple> configs = std::nullopt) {
+static auto check_bf16_dense_operands(const torch::Tensor& a, const torch::Tensor& b,
+                                      const torch::Tensor& d) {
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && d.dim() == 2, "BF16 dense GEMM requires rank-2 tensors");
     // Host tile/grid calculations add up to 511 before division in int32.
     for (auto size : {a.size(0), a.size(1), b.size(0), b.size(1), d.size(0), d.size(1)})
@@ -133,11 +132,32 @@ void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::T
     int device;
     DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&device));
     TORCH_CHECK(a.get_device() == device, "GEMM tensors must be on the current accelerator");
+    TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
+                "GEMM output must not overlap an input");
+    return std::make_tuple(m, n, k, layout);
+}
+
+// For R = M / cp_size, store (A @ B.T)[rank * R + i] at D[i * cp_size + rank].
+void bf16_gemm_nt_interleaved(const torch::Tensor& a, const torch::Tensor& b,
+                              const torch::Tensor& d, int cp_size) {
+    const auto [m, n, k, layout] = check_bf16_dense_operands(a, b, d);
+    TORCH_CHECK(cp_size > 0 && m > 0 && m % cp_size == 0, "Positive M must be divisible by positive cp_size");
+    TORCH_CHECK(layout.nt() && d.scalar_type() == torch::kBFloat16,
+                "Interleaved GEMM requires contiguous BF16 matrices");
+    TORCH_CHECK(!a.is_neg() && !b.is_neg(), "Interleaved GEMM does not support lazy negative inputs");
+    TORCH_CHECK(get_ppu_arch() == AC_PPU0015, "Interleaved GEMM requires PPU1.5");
+    const bool launched = bf16_gemm_buffered(a, b, d, m, n, k, std::nullopt, nullptr, cp_size);
+    TORCH_CHECK(launched, "Unsupported buffered BF16 GEMM shape, alignment or runtime configuration");
+    record_bf16_output_write(d);
+}
+
+void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+                  const std::optional<torch::Tensor>& c, const std::string& compiled_dims,
+                  std::optional<ConfigTuple> configs = std::nullopt) {
+    const auto [m, n, k, layout] = check_bf16_dense_operands(a, b, d);
     const auto arch = get_ppu_arch();
     if (!layout.nt())
         require_bf16_transpose_support(arch);
-    TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
-                "GEMM output must not overlap an input");
     if (c.has_value()) {
         if (arch == AC_PPU0015 && c->sizes() != d.sizes()) {
             TORCH_CHECK(c->dim() == 2 && c->size(0) == 1 && c->size(1) == n,
@@ -2229,6 +2249,8 @@ static void register_apis(pybind11::module_& m) {
     // BF16 GEMMs
     m.def("gemm_fp32_fp32_fp32_nt", &gemm_fp32_fp32_fp32_nt,
           py::arg("a"), py::arg("b"), py::arg("d"));
+    m.def("bf16_gemm_nt_interleaved", &bf16_gemm_nt_interleaved,
+          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("cp_size"));
     m.def("bf16_gemm_nt", &bf16_gemm_nt, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
     m.def("bf16_gemm_nn", &bf16_gemm_nn, py::arg("a"), py::arg("b"), py::arg("d"),
