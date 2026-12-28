@@ -280,6 +280,7 @@ using ConfigResult = std::tuple<int, int, int, int, int, int, int, std::tuple<in
 struct DenseBf16Layout {
     bool a_m_major = false;
     bool b_n_major = false;
+    int cp_size = 1;
 
     bool nt() const { return !a_m_major && !b_n_major; }
     const char* name() const {

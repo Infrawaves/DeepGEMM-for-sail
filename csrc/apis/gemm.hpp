@@ -146,8 +146,12 @@ void bf16_gemm_nt_interleaved(const torch::Tensor& a, const torch::Tensor& b,
                 "Interleaved GEMM requires contiguous BF16 matrices");
     TORCH_CHECK(!a.is_neg() && !b.is_neg(), "Interleaved GEMM does not support lazy negative inputs");
     TORCH_CHECK(get_ppu_arch() == AC_PPU0015, "Interleaved GEMM requires PPU1.5");
-    const bool launched = bf16_gemm_buffered(a, b, d, m, n, k, std::nullopt, nullptr, cp_size);
-    TORCH_CHECK(launched, "Unsupported buffered BF16 GEMM shape, alignment or runtime configuration");
+    TORCH_CHECK(buffered_output_shape_stages(m, n, k), "Unsupported interleaved BF16 GEMM shape");
+    TORCH_CHECK(is_bf16x8_aligned(a.data_ptr()) && is_bf16x8_aligned(b.data_ptr()) && is_bf16x8_aligned(d.data_ptr()),
+                "Interleaved GEMM requires 16-byte alignment");
+    if (!buffered_output_wide(n) || !bf16_gemm_buffered(a, b, d, m, n, k, std::nullopt, nullptr, cp_size)) {
+        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, std::nullopt, nullptr, {.cp_size = cp_size});
+    }
     record_bf16_output_write(d);
 }
 

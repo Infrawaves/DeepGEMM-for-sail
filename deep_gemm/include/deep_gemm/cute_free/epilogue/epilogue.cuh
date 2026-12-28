@@ -30,7 +30,7 @@ namespace epilogue {
 // =============================================================================
 
 template <typename Element, typename CLayoutT, int WARP_M, int WARP_N, bool IsAlignedN, bool UsePackedStore,
-          bool VectorStore = false>
+          bool VectorStore = false, int CPSize = 1>
 struct Epilogue {
   using ElementOutput = Element;
   using CLayout = CLayoutT;
@@ -102,6 +102,32 @@ struct Epilogue {
 
     const int first_row = m_offset + warp_row * WARP_M + t_row;
     const int first_col = n_offset + warp_col * WARP_N + t_col * kColsPerThread;
+
+    if constexpr (CPSize > 1) {
+      static_assert(!WithC && UsePackedStore);
+      const int rows_per_rank = max_row / CPSize;
+      #pragma unroll
+      for (int mi = 0; mi < kMmasPerWarpM; ++mi) {
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+          const int r = first_row + mi * kMmaM + half * kHalfMmaM;
+          if (r >= max_row) continue;
+          const int row = (r % rows_per_rank) * CPSize + r / rows_per_rank;
+          auto* dst = reinterpret_cast<StorageType*>(ptr_D) + int64_t(row) * ldd;
+          #pragma unroll
+          for (int ni = 0; ni < kMmasPerWarpN; ++ni) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              const int col = first_col + ni * kMmaN + h * kHalfMmaN;
+              const int i = half * 2 + h * 4;
+              if (kIsAlignedN || col < max_col)
+                store_pair<false>(dst + col, ptr_D, nullptr, accum[mi][ni][i + 1], accum[mi][ni][i]);
+            }
+          }
+        }
+      }
+      return;
+    }
 
     StorageType* base_ptr = reinterpret_cast<StorageType*>(ptr_D)
                             + int64_t(first_row) * ldd + first_col;
