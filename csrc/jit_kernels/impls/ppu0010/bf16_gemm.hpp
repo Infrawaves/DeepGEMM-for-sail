@@ -560,7 +560,8 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
             std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             use_packed_store ? "true" : "false",
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
-            info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
+            info.layout.cp_size > 1 ? fmt::format(", false, false, false, false, {}", info.layout.cp_size)
+                             : info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
                              : kRowBias ? fmt::format(", {}, {}", info.layout.a_m_major, info.layout.b_n_major)
                              : fmt::format(", {}, {}, {}, {}", WithC, WithC && info.prefetch_c_in_prologue,
                                            info.layout.a_m_major, info.layout.b_n_major),
@@ -579,6 +580,7 @@ class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputR
 public:
     struct Args : PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args {
         int cp_size = 1;
+        bool aligned_shards = false;
     };
     struct Params {
         const cutlass::bfloat16_t *a, *b;
@@ -588,13 +590,13 @@ public:
     };
     static auto compile_key(const Args& args) {
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
-            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages, args.cp_size);
+            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages, args.cp_size, args.aligned_shards);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/{5}.cuh>
 template <int WarpM, bool DoubleBuffered>
-using Store = deep_gemm::BufferedBf16Store<WarpM, DoubleBuffered, {9}>;
+using Store = deep_gemm::BufferedBf16Store<WarpM, DoubleBuffered, {9}, {11}>;
 using Kernel = deep_gemm::{8}<{0}, {1}, {2}{10}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
@@ -610,7 +612,8 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
             args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params),
             RowBias ? "bf16_bias_buffered" : "bf16_buffered_output",
             RowBias ? ", const cutlass::bfloat16_t* bias" : "", RowBias ? ", bias" : "",
-            RowBias ? "BufferedBf16BiasKernel" : "BufferedBf16Kernel", args.cp_size, RowBias ? "" : ", Store");
+            RowBias ? "BufferedBf16BiasKernel" : "BufferedBf16Kernel", args.cp_size, RowBias ? "" : ", Store",
+            args.aligned_shards);
     }
 };
 
@@ -872,7 +875,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // Dense GEMV fast path (m == 1 or 2): SIMT avoids the tile path's BM=16
         // padding (15/16 lane waste at m==1, 14/16 at m==2). Explicit configs force tile.
         if constexpr (kAllowGemv) {
-            if ((m == 1 || m == 2) && layout.nt() && !configs.has_value() &&
+            if ((m == 1 || m == 2) && layout.cp_size == 1 && layout.nt() && !configs.has_value() &&
                 gemv_dense_bf16(lhs, rhs, out, m, n, k, false, source))
                 return;
         }
@@ -979,6 +982,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         std::string cute_free_kernel_name =
             overlap_on ? "ppu0015_bf16_deep_gemm_cute_free_ovlp" : "ppu0015_bf16_deep_gemm_cute_free";
         if constexpr (WithC) cute_free_kernel_name += "_with_c";
+        if (layout.cp_size > 1) cute_free_kernel_name += fmt::format("_cp{}", layout.cp_size);
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
@@ -1685,6 +1689,7 @@ template <bool RowBias = false>
     args.kernel_params.problem_shape = {m,n,k,1};
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
     args.cp_size = cp_size;
+    args.aligned_shards = cp_size > 1 && (m / cp_size) % 64 == 0;
     if (cp_size > 1) args.launch_info.kernel_name += fmt::format("_cp{}", cp_size);
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;

@@ -53,10 +53,10 @@ template <int BLOCK_M, int BLOCK_N, int BLOCK_K,
           bool UsePackedStore,
           typename GemmTypeTag, typename ElementOutput = cutlass::bfloat16_t,
           int BCachePolicy = 1, bool NonPersistent = false, bool WithC = false,
-          bool PrefetchCInPrologue = false, bool AMajorM = false, bool BMajorN = false>
+          bool PrefetchCInPrologue = false, bool AMajorM = false, bool BMajorN = false, int CPSize = 1>
 using BF16GemmCuteFreeKernel = BF16GemmWithEpilogue<
     BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, STAGES, DenseS2Opt, OverlapPrologue, GemmTypeTag,
-    epilogue::Epilogue<ElementOutput, mma::Bf16MmaAtom::CLayout, WARP_M, WARP_N, IsAlignedN, UsePackedStore>,
+    epilogue::Epilogue<ElementOutput, mma::Bf16MmaAtom::CLayout, WARP_M, WARP_N, IsAlignedN, UsePackedStore, CPSize>,
     BCachePolicy, NonPersistent, WithC, PrefetchCInPrologue, AMajorM, BMajorN>;
 
 } // namespace deep_gemm

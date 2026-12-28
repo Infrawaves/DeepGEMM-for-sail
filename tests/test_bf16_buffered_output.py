@@ -270,6 +270,10 @@ def test_buffered_policy_compile_time_assertions(tmp_path):
 
 @pytest.mark.parametrize('m,n,k,cp_size', [
     (8, 264, 192, 8), (261, 264, 192, 3),
+    (2048, 144, 7168, 8), (16384, 144, 7168, 8),
+    (2048, 6144, 7168, 8), (16384, 6144, 7168, 8),
+    (264, 760, 256, 4), (264, 768, 256, 4), (768, 768, 256, 4),
+    (576, 1032, 192, 3), (579, 1032, 192, 3),
     (264, 264, 192, 1), (264, 264, 192, 2), (264, 264, 192, 4), (264, 264, 192, 8),
     (2048, 6288, 7168, 16), (2048, 6288, 7168, 8), (16384, 6288, 7168, 8),
 ])
@@ -284,6 +288,19 @@ def test_interleaved(m, n, k, cp_size):
     expected = ref.view(cp_size, m // cp_size, n).transpose(0, 1)
     torch.testing.assert_close(d.view(m // cp_size, cp_size, n), expected, rtol=0, atol=0)
     assert (storage[:64] == -123).all() and (storage[-64:] == -123).all()
+
+
+def test_interleaved_switches_layout_in_cache():
+    # Alternate full and split warp shards without changing N, K or CP size.
+    for n in (144, 1024):
+        for m, cp_size in [(1024, 4), (1032, 4), (1024, 8), (1024, 1), (1024, 4)]:
+            a, b = inputs(n, 256, m=m)
+            _, d = output(n, m=m)
+            a.sign_()
+            b.sign_()
+            dg.bf16_gemm_nt_interleaved(a, b, d, cp_size)
+            expected = (a.float() @ b.float().T).bfloat16().view(cp_size, -1, n).transpose(0, 1)
+            assert torch.equal(d.view(-1, cp_size, n), expected)
 
 
 @pytest.mark.parametrize('m,cp_size', [(0, 8), (7, 8), (8, 3), (8, 0), (8, -1)])

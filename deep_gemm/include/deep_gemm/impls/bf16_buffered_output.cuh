@@ -120,7 +120,7 @@ struct BufferedBf16Mainloop {
 // Warp-local 8x72 BF16 scratch coalesces fragmented MMA output into uint4
 // stores. The two-buffer plan alternates spare A/B stages; the single-buffer
 // plan synchronizes readers before reusing the same scratch row batch.
-template <int WarpM, bool DoubleBuffered, int CPSize>
+template <int WarpM, bool DoubleBuffered, int CPSize, bool AlignedShards = false>
 struct BufferedBf16Store {
   using Element = cutlass::bfloat16_t;
   using Traits = epilogue::EpilogueElementTraits<Element>;
@@ -131,6 +131,11 @@ struct BufferedBf16Store {
   static __device__ __forceinline__ void store(
       char* scratch, int m, int n, int wr, int wc, int lane, Element* d, int ldd, int rows, int cols,
       float const (&acc)[WarpM / 16][4][8], const Element* = nullptr) {
+    // An aligned full warp tile never crosses a rank boundary. Its output rows
+    // have constant stride CPSize, so map the warp origin only once.
+    const int rows_per_rank = rows / CPSize;
+    const int start = m + wr * WarpM;
+    const int first_row = (start % rows_per_rank) * CPSize + start / rows_per_rank;
     #pragma unroll
     for (int base = 0; base < WarpM; base += 8) {
       const int slot = DoubleBuffered ? (base / 8) & 1 : 0;
@@ -152,12 +157,13 @@ struct BufferedBf16Store {
         const int r = m + wr * WarpM + base + rr, c = n + wc * 64 + cc;
         if ((!CheckRows || r < rows) && (!CheckCols || c < cols)) {
           int row = r;
-          if constexpr (CPSize > 1) {
-            const int rows_per_rank = rows / CPSize;
+          if constexpr (AlignedShards && WarpM == 64)
+            row = first_row + (base + rr) * CPSize;
+          else if constexpr (CPSize > 1)
             row = (r % rows_per_rank) * CPSize + r / rows_per_rank;
-          }
           auto* dst = reinterpret_cast<uint4*>(d + int64_t(row) * ldd + c);
-          if constexpr (DoubleBuffered) __stcg(dst, value);
+          if constexpr (AlignedShards) __stcs(dst, value);
+          else if constexpr (DoubleBuffered) __stcg(dst, value);
           else *dst = value;
         }
       }
