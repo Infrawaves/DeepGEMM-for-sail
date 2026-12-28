@@ -183,6 +183,7 @@ public:
         int64_t* ids;
         float* weights;
         uint32_t num_tokens, capacity;
+        const int32_t* valid_token_count;
     };
 
     static std::string generate_impl(const Args& args) {
@@ -199,7 +200,7 @@ static void __instantiate_kernel() {{
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.hidden_states, args.topk_idx.data_ptr(),
                                             args.topk_weights, args.data, args.scales, args.ids, args.weights,
-                                            args.num_tokens, args.capacity));
+                                            args.num_tokens, args.capacity, args.valid_token_count));
     }
 };
 
@@ -207,20 +208,44 @@ template <bool Int8>
 static void mega_moe_pre_dispatch_impl(
     const torch::Tensor& hidden_states, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
     const torch::Tensor& data, const torch::Tensor& scales, const torch::Tensor& ids, const torch::Tensor& weights,
-    int num_experts) {
+    int num_experts, const int32_t* valid_token_count) {
     using Runtime = MegaMoEPreDispatchRuntime<Int8>;
     const int hidden = hidden_states.size(1), num_topk = topk_idx.size(1);
     const int threads = Int8 ? 256 : fp4_pre_dispatch_threads(hidden);
     typename Runtime::Args args{hidden, num_topk, num_experts,
         {dim3(1), dim3(threads), 0}, hidden_states.data_ptr(), topk_idx, topk_weights.data_ptr<float>(),
         data.data_ptr(), scales.data_ptr(), ids.data_ptr<int64_t>(), weights.data_ptr<float>(),
-        static_cast<uint32_t>(hidden_states.size(0)), static_cast<uint32_t>(data.size(0))};
+        static_cast<uint32_t>(hidden_states.size(0)), static_cast<uint32_t>(data.size(0)), valid_token_count};
     const auto runtime = compiler->build(Runtime::kName, Runtime::generate(args));
     constexpr uint32_t padding_routes_per_cta = 1024;
     args.launch_args.grid_dim.x = args.num_tokens +
         ceil_div((args.capacity - args.num_tokens) * num_topk, padding_routes_per_cta);
     Runtime::launch(runtime, args);
 }
+
+class MegaMoEClearTailRuntime final : public LaunchRuntime<MegaMoEClearTailRuntime> {
+public:
+    static constexpr const char* kName = "mega_moe_clear_tail";
+    struct Args {
+        int hidden;
+        LaunchArgs launch_args;
+        void* output;
+        const int32_t* valid_token_count;
+    };
+
+    static std::string generate_impl(const Args& args) {
+        return fmt::format(R"(
+#include <deep_gemm/impls/ppu0010_mega_moe_pre_dispatch.cuh>
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_clear_tail<{}, {}>);
+}}
+)", args.hidden, args.launch_args.block_dim.x);
+    }
+
+    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.output, args.valid_token_count));
+    }
+};
 
 template <class Scale, class BufferLayout>
 static auto make_mega_moe_scheduler(

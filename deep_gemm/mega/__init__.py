@@ -15,7 +15,7 @@ from ..utils.math import align, ceil_div
 
 __all__ = [
     "SymmBuffer", "get_symm_buffer_for_mega_moe", "transform_weights_for_mega_moe",
-    "fp4_fp4_mega_moe", "mega_moe_pre_dispatch",
+    "fp4_fp4_mega_moe", "mega_moe_pre_dispatch", "mega_moe_clear_tail",
     "transform_weights_for_fp8_mega_moe", "transform_weights_for_w4a16_mega_moe",
     "fp8_fp8_mega_moe", "bf16_fp4_mega_moe",
     "transform_weights_for_w4a8_mega_moe", "fp8_fp4_mega_moe",
@@ -264,8 +264,14 @@ def mega_moe_pre_dispatch(
     num_tokens: int,
     group_size: int = 32,
     mma_type: str = "fp4xfp4",
+    *,
+    valid_token_count: Optional[torch.Tensor] = None,
 ) -> None:
     """Prepare BF16 inputs and routes for the selected precision workspace.
+
+    For FP4, valid_token_count is an optional device int32 scalar in [0, num_tokens].
+    Rows in [valid_token_count, num_tokens) are staged with zero data, scales and
+    weights, and expert IDs of -1. Without a count all input rows are live.
 
     Pass the four original views of one live SymmBuffer, as in SGLang.
     num_tokens must match x.shape[0]. MXFP4 requires group_size=32 and INT8 requires 0;
@@ -280,7 +286,16 @@ def mega_moe_pre_dispatch(
     _C.mega_moe_pre_dispatch(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
-        num_tokens, group_size, _normalize_mma_type(mma_type))
+        num_tokens, group_size, _normalize_mma_type(mma_type), valid_token_count)
+
+
+def mega_moe_clear_tail(y: torch.Tensor, valid_token_count: torch.Tensor) -> None:
+    """Zero y[valid_token_count:] in place, leaving the live prefix untouched.
+
+    y is a contiguous BF16 MegaMoE output. The count is an int32 scalar on
+    the same device and can change between graph replays.
+    """
+    _C.mega_moe_clear_tail(y, valid_token_count)
 
 
 def fp4_fp4_mega_moe(
