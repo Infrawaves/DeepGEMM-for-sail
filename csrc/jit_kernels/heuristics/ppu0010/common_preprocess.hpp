@@ -238,20 +238,24 @@ inline PreprocessedWeights preprocess_weights_and_scales(
         auto weight_out = weight;
         auto scale_out = *weight_scale;
         if (swizzle_b) {
-            // Offline B-row permutation for coalesced epilogue stores. Within each 16-col MMA atom,
-            // reorder rows so that each lane's scattered fragment columns {2q,2q+1,2q+8,2q+9}
-            // map to contiguous output columns {4q,4q+1,4q+2,4q+3}. The kernel epilogue then writes
-            // one b64 (4 bf16) per lane per atom instead of 2x b32. Output stays in natural order.
-            // Requires m16n16 MMA; type-agnostic (commutes with per-row quantization along K).
             TORCH_CHECK(!fuse_activation && weight_out.defined() && weight_scale.has_value(),
                         "swizzle_b requires fuse_activation=False and both weight and scale");
             DG_HOST_ASSERT(weight_out.dim() == 3 && weight_out.dtype() == torch::kUInt8);
             const int64_t n = weight_out.size(1);
             TORCH_CHECK(n % 16 == 0, "swizzle_b requires N % 16 == 0");
-            // perm[c] = destination row within a 16-col atom for source row c.
+            // packed[i] = original[indices[i]] for both B and SFB. Choose one layout
+            // for the entire N dimension, independent of the tile selected at launch.
+            // In a 16-column MMA atom, lane q of a quad owns pairs at 2*q and 2*q+8.
+            // The 16-column layout puts those four BF16 values at 4*q in D.
+            // For N divisible by 64, pair atoms 0/2 and 1/3 to give each lane eight
+            // adjacent values. The 64 columns are 2 warps x 4 lanes x 2 atoms x 2 pairs x 2 values.
+            // [warp, lane, atom, pair, value] -> [atom, warp, pair, lane, value].
             auto options = torch::TensorOptions().dtype(torch::kLong).device(weight_out.device());
-            auto base = torch::tensor({0,1,4,5,8,9,12,13,2,3,6,7,10,11,14,15}, options);
-            auto offsets = torch::arange(0, n, 16, options).unsqueeze(1);
+            const bool pair_atoms = n % 64 == 0;
+            auto base = pair_atoms
+                ? torch::arange(64, options).view({2, 4, 2, 2, 2}).permute({2, 0, 3, 1, 4}).reshape({64})
+                : torch::tensor({0,1,4,5,8,9,12,13,2,3,6,7,10,11,14,15}, options);
+            auto offsets = torch::arange(0, n, base.numel(), options).unsqueeze(1);
             auto indices = (offsets + base.unsqueeze(0)).reshape({-1});
             weight_out = weight_out.index_select(1, indices).contiguous();
             scale_out = scale_out.index_select(-2, indices).contiguous();
@@ -275,7 +279,7 @@ inline PreprocessedWeights preprocess_weights_and_scales(
             DG_HOST_ASSERT(weight_scale->size(0) == num_groups && sfn == n && sfk == ceil_div<int64_t>(k, 16));
             scale_out = situ_w13 ? pack_situ_w13_rows(*weight_scale) : interleave_gate_up_rows(*weight_scale);
         }
-        // Keep the packed weight unchanged unless gate/up interleaving was requested.
+        // Only gate/up interleaving and B swizzling change the packed weight order.
         // The legacy scale-only API uses an undefined weight and returns only the scale.
         auto scales = scale_out.contiguous();
         if (scales.scalar_type() == torch::kUInt16) scales = scales.view(torch::kUInt8);
