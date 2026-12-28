@@ -60,6 +60,7 @@ from ._C import (
 from ._C import (
     # BF16 GEMMs
     bf16_gemm_nt,
+    bf16_gemm_nt_interleaved,
     bf16_gemm_nn,
     bf16_gemm_tn,
     bf16_gemm_tt,

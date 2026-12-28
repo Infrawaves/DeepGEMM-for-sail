@@ -626,7 +626,7 @@ static void launch(const torch::Tensor& a, const torch::Tensor& b, const torch::
 
     const auto* row = static_cast<const cutlass::bfloat16_t*>(bias.data_ptr());
     const bool pair_aligned = reinterpret_cast<uintptr_t>(row) % sizeof(uint32_t) == 0;
-    if (plan.try_buffered && pair_aligned && LaunchBuffered(a, b, d, m, n, k, plan.tile, row))
+    if (plan.try_buffered && pair_aligned && LaunchBuffered(a, b, d, m, n, k, plan.tile, row, 1))
         return;
     LaunchBf16(a, b, d, m, n, k, plan.tile, row, layout);
 }

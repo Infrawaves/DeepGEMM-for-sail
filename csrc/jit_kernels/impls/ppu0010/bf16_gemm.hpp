@@ -579,6 +579,7 @@ class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputR
 public:
     struct Args : PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args {
         bool wide = false;
+        int cp_size = 1;
     };
     struct Params {
         const cutlass::bfloat16_t *a, *b;
@@ -589,12 +590,14 @@ public:
     static auto compile_key(const Args& args) {
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
             cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages,
-            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide);
+            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide, args.cp_size);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/{5}.cuh>
-{11}using Kernel = deep_gemm::{8}<{0}, {1}, {2}>;
+{11}template <int WarpM, bool DoubleBuffered>
+using Store = deep_gemm::BufferedBf16Store<WarpM, DoubleBuffered, {12}>;
+using Kernel = deep_gemm::{8}<{0}, {1}, {2}{13}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 __global__ void {3}(typename Kernel::Params params{6}) {{
@@ -613,7 +616,8 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
                 args.launch_info.layout.a_m_major && args.launch_info.layout.b_n_major ? "BufferedBf16TnKernel" :
                 args.wide ? "Bf16WideNtKernel" : "BufferedBf16Kernel",
             args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major,
-            RowBias ? "" : "#include <deep_gemm/impls/bf16_wide_nt.cuh>\n");
+            RowBias ? "" : "#include <deep_gemm/impls/bf16_wide_nt.cuh>\n",
+            args.cp_size, args.cp_size > 1 ? ", Store" : "");
     }
 };
 
@@ -1672,7 +1676,7 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
 template <bool RowBias = false, bool TN = false>
 [[gnu::noinline]] static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b,
         const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs,
-        const cutlass::bfloat16_t* row_bias = nullptr) {
+        const cutlass::bfloat16_t* row_bias = nullptr, int cp_size = 1) {
     if (configs.has_value() ||
         (reinterpret_cast<uintptr_t>(a.data_ptr()) | reinterpret_cast<uintptr_t>(b.data_ptr()) |
          reinterpret_cast<uintptr_t>(d.data_ptr())) % 16 != 0 ||
@@ -1685,7 +1689,7 @@ template <bool RowBias = false, bool TN = false>
                                                            deep_gemm_lut::RuntimeLutKind::BF16))) return false;
     using Runtime = BF16BufferedOutputRuntime<RowBias>;
     typename Runtime::Args args{};
-    args.wide = !RowBias && !TN && wide_nt_pipeline(m, n, k);
+    args.wide = !RowBias && !TN && cp_size == 1 && wide_nt_pipeline(m, n, k);
     const int stages = args.wide ? 4 : ring_stages;
     args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
         "ppu0015_bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
@@ -1696,6 +1700,8 @@ template <bool RowBias = false, bool TN = false>
     args.kernel_params.problem_shape = {m,n,k,1};
     if (args.wide) args.launch_info.kernel_name += "_wide";
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
+    args.cp_size = cp_size;
+    if (cp_size > 1) args.launch_info.kernel_name += fmt::format("_cp{}", cp_size);
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;
     const auto stream = current_stream();
