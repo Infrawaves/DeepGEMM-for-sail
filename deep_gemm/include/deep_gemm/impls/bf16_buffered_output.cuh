@@ -120,8 +120,8 @@ struct BufferedBf16Mainloop {
 // Warp-local 8x72 BF16 scratch coalesces fragmented MMA output into uint4
 // stores. The two-buffer plan alternates spare A/B stages; the single-buffer
 // plan synchronizes readers before reusing the same scratch row batch.
-template <int WarpM, bool DoubleBuffered>
-struct BufferedBf16Epilogue {
+template <int WarpM, bool DoubleBuffered, int CPSize>
+struct BufferedBf16Store {
   using Element = cutlass::bfloat16_t;
   using Traits = epilogue::EpilogueElementTraits<Element>;
   static constexpr int kWarpBytes = 8 * 72 * sizeof(Element);
@@ -151,7 +151,12 @@ struct BufferedBf16Epilogue {
         const uint4 value = *reinterpret_cast<uint4 const*>(buf + rr * 72 + cc);
         const int r = m + wr * WarpM + base + rr, c = n + wc * 64 + cc;
         if ((!CheckRows || r < rows) && (!CheckCols || c < cols)) {
-          auto* dst = reinterpret_cast<uint4*>(d + int64_t(r) * ldd + c);
+          int row = r;
+          if constexpr (CPSize > 1) {
+            const int rows_per_rank = rows / CPSize;
+            row = (r % rows_per_rank) * CPSize + r / rows_per_rank;
+          }
+          auto* dst = reinterpret_cast<uint4*>(d + int64_t(row) * ldd + c);
           if constexpr (DoubleBuffered) __stcg(dst, value);
           else *dst = value;
         }
@@ -160,6 +165,9 @@ struct BufferedBf16Epilogue {
     }
   }
 };
+
+template <int WarpM, bool DoubleBuffered>
+using BufferedBf16Epilogue = BufferedBf16Store<WarpM, DoubleBuffered, 1>;
 
 // Reuse the existing atoms, Params ABI and scheduler for arbitrary M tails
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
