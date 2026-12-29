@@ -784,6 +784,7 @@ struct Bf16GemmAGConfig {
     Bf16GemmAGRoute route = Bf16GemmAGRoute::CopyEngine;
     bool vector_store = false, persistent = false;
     bool buffered_output = false;
+    bool projection = false;
     deep_gemm_bf16_common::DenseBf16Schedule schedule{};
 };
 

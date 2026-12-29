@@ -157,14 +157,14 @@ class Bf16GemmAGDenseRuntime final : public LaunchRuntime<Bf16GemmAGDenseRuntime
         AgGemmParams kernel_params;
         GemmCommTileConfig config;
         int m, n, k, wk, world, chunk_rows;
-        bool b_n_major;
+        bool b_n_major, interleave;
         DenseBf16Schedule schedule;
     };
     static constexpr const char* name = "ppu0015_ce_all_gather_gemm_cute_free";
 
     static auto compile_key(const Args& a) {
         return std::make_tuple(a.config, a.m, a.n, a.k, a.wk, a.world, a.chunk_rows, a.b_n_major,
-                               a.kernel_params.rank_order != 0, a.schedule.overlap_on,
+                               a.kernel_params.rank_order != 0, a.interleave, a.schedule.overlap_on,
                                a.schedule.memory_policy.b_cache_policy, a.schedule.memory_policy.nonpersistent);
     }
     static std::string generate_impl(const Args& a) {
@@ -172,14 +172,14 @@ class Bf16GemmAGDenseRuntime final : public LaunchRuntime<Bf16GemmAGDenseRuntime
         return fmt::format(R"(
 #include <deep_gemm/gemm_comm/bf16_gemm_comm.cuh>
 using Kernel = deep_gemm::gemm_comm::DenseBf16AgGemm<{}, {}, {}, {}, {}, {}, {}, {}, {}, {},
-                                                    {}, {}, {}, {}, {}, {}, {}>;
+                                                    {}, {}, {}, {}, {}, {}, {}, {}>;
 extern "C" __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 void {}(deep_gemm::gemm_comm::AgGemmParams p) {{
     extern __shared__ char smem[];
     Kernel{{}}(p, smem);
 }}
 )", a.m, a.n, a.k, bm, bn, bk, wm, wn, a.wk, stages, a.world, a.chunk_rows,
-            a.kernel_params.rank_order != 0, a.schedule.overlap_on,
+            a.kernel_params.rank_order != 0, a.interleave, a.schedule.overlap_on,
             a.schedule.memory_policy.b_cache_policy, a.schedule.memory_policy.nonpersistent, a.b_n_major, name);
     }
     static void launch_impl(const KernelHandle& k, const LaunchConfigHandle& c, const Args& a) {
@@ -194,19 +194,19 @@ class Bf16GemmAGBufferedRuntime final : public LaunchRuntime<Bf16GemmAGBufferedR
 
     static auto compile_key(const Args& a) {
         return std::make_tuple(a.m, a.n, a.k, std::get<6>(a.config), a.world, a.chunk_rows,
-                               a.kernel_params.rank_order != 0);
+                               a.kernel_params.rank_order != 0, a.interleave);
     }
     static std::string generate_impl(const Args& a) {
         return fmt::format(R"(
 #include <deep_gemm/gemm_comm/bf16_gemm_comm.cuh>
-using Kernel = deep_gemm::gemm_comm::BufferedBf16AgGemm<{}, {}, {}, {}, {}, {}, {}>;
+using Kernel = deep_gemm::gemm_comm::BufferedBf16AgGemm<{}, {}, {}, {}, {}, {}, {}, {}>;
 extern "C" __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 void {}(deep_gemm::gemm_comm::AgGemmParams p) {{
     extern __shared__ char smem[];
     Kernel{{}}(p, smem);
 }}
 )", a.m, a.n, a.k, std::get<6>(a.config), a.world, a.chunk_rows,
-            a.kernel_params.rank_order ? "true" : "false", name);
+            a.kernel_params.rank_order ? "true" : "false", a.interleave, name);
     }
 };
 
@@ -278,7 +278,7 @@ inline auto prepare_rank_major_bf16_gemm_nt(const torch::Tensor& a, const torch:
 
 inline auto prepare_bf16_gemm_ag_kernel(const torch::Tensor& input, const torch::Tensor& weight, const torch::Tensor& out,
                                         const torch::Tensor& state, int rank, int world, const Bf16GemmAGConfig& plan,
-                                        AgTwoStageOrder order, bool buffered) {
+                                        AgTwoStageOrder order, bool buffered, bool interleave) {
     const auto& [config, wk] = plan.selected;
     const auto& schedule = plan.schedule;
     const bool b_n_major = plan.b_n_major;
@@ -309,7 +309,7 @@ inline auto prepare_bf16_gemm_ag_kernel(const torch::Tensor& input, const torch:
     Bf16GemmAGDenseRuntime::Args a{
         {dim3(sms), dim3(threads), std::get<0>(smem)},
         {input.data_ptr(), weight.data_ptr(), out.data_ptr(), state.data_ptr<int64_t>(), rank, order.ranks},
-        config, m, n, k, wk, world, plan.chunk_rows, b_n_major, schedule};
+        config, m, n, k, wk, world, plan.chunk_rows, b_n_major, interleave, schedule};
     std::shared_ptr<KernelRuntime> kernel;
     if (buffered) {
         kernel = compiler->build_cached<Bf16GemmAGBufferedRuntime>(Bf16GemmAGBufferedRuntime::name, a);
@@ -442,7 +442,7 @@ inline GemmAGResources launch_bf16_resident_gemm_ag(
 }
 
 inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const torch::Tensor& b,
-                                                const torch::Tensor& out, bool launch, bool buffered) {
+                                                const torch::Tensor& out, bool launch, bool buffered, bool interleave) {
     const int sms = get_num_sms();
     if (launch && get_env<int>("show_log", 0)) {
         if (plan.resident) {
@@ -503,15 +503,18 @@ inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const to
     }
     TORCH_CHECK(transport, "BF16 CE execution requires initialized transport");
     const auto consumer = prepare_bf16_gemm_ag_kernel(a, b, out, transport->state, rank, world, plan,
-                                                      order, buffered);
+                                                      order, buffered, interleave);
     if (!launch) {
         transport->prepare(false);
         return inspect_or_launch_gemm_ag(consumer, false);
     }
     GemmAGResources result{};
     const auto run_consumer = [&] { result = inspect_or_launch_gemm_ag(consumer, true); };
-    const int block_m = std::get<1>(plan.selected.first);
-    auto pending = transport->enqueue(a, block_m, plan.chunk_rows, false, run_consumer, order, !buffered);
+    // Prepared inputs already occupy their slot. Buffered can read complete
+    // owner tiles directly from an external input.
+    const int block_m = plan.projection ? 0 : std::get<1>(plan.selected.first);
+    auto pending = transport->enqueue(a, block_m, plan.chunk_rows, false, run_consumer, order,
+                                      !plan.projection && !buffered);
     transport->finish(pending, true);
     return result;
 }

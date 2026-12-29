@@ -1169,6 +1169,52 @@ def check_buffered_ce_reuse(group):
         ws.close()
 
 
+def check_bf16_projection(group):
+    # Use exact integer products to check rank/CP order across both math
+    # pipelines. The local height may be smaller than or straddle a tile.
+    tp, k = group.size(), 7168
+    shapes = [(512, 6144), (2048, 6144), (3072, 6288), (8200, 6144), (16000, 6288)]
+    ws = workspace(group, "bf16", max(m for m, _ in shapes), None, k)
+    rng = torch.Generator(device=ws.device).manual_seed(98221 + group.rank())
+    graph = None
+    try:
+        for m, n in shapes:
+            x = torch.empty((m // tp, k), device=ws.device, dtype=torch.bfloat16)
+            a = torch.empty((m, k), device=ws.device, dtype=x.dtype)
+            b = x.new_empty((n, k)).random_(-1, 2, generator=rng)
+            storage = x.new_full((m * n + 128,), 11)
+            out = storage[64:-64].view(m, n)
+            for cp in (False, True):
+                projection = ws.prepare_bf16_projection(m, n, interleave=cp)
+                assert projection is not None
+                x.random_(-1, 2, generator=rng)
+                projection.local_input.copy_(x)
+                projection(b, out)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    projection.local_input.copy_(x)
+                    projection(b, out)
+                for _ in range(2):
+                    x.random_(-1, 2, generator=rng)
+                    out.fill_(float("nan"))
+                    graph.replay()
+                    dist.all_gather_into_tensor(a, x, group=group)
+                    assert torch.equal(projection.gathered_input, a)
+                    expected = a @ b.T
+                    if cp:
+                        expected = expected.view(tp, -1, n).transpose(0, 1).reshape(m, n)
+                    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                    assert (storage[:64] == 11).all() and (storage[-64:] == 11).all()
+                graph = None
+            # External input and the prepared slot have independent plans.
+            execute(ws, "bf16", x, b, out)
+            check_output(out, a @ b.T)
+        return dict(projection_shapes=shapes, cp=True, changed_input_graph=True)
+    finally:
+        graph = None
+        ws.close()
+
+
 def check_bf16(args, group):
     check_two_stage_topology()
     tp = group.size()
@@ -1230,6 +1276,8 @@ def check_bf16(args, group):
     assert inspect_config("bf16", tp * 17, 1030, 16384, tp)["route"] == "ce"
     records.append(check_case(group, args, "bf16", (tp * 17, 1030, 16384), wrap=True))
     if tp == 8:
+        if deep_gemm._C._GemmAGContext.has_copy_engine():
+            records.append(check_bf16_projection(group))
         records.append(check_buffered_ce_reuse(group))
         records.append(check_case(group, args, "bf16", (8192, 1024, 512), wrap=True))
         records.append(check_case(group, args, "bf16", (8216, 1544, 768), wrap=True))

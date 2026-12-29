@@ -334,6 +334,22 @@ class _AGStorage:
         torch.cuda.synchronize(self.device)
 
 
+class _Bf16AGProjection:
+    def __init__(self, workspace, gathered, n, interleave):
+        self.workspace, self.n, self.interleave = workspace, n, interleave
+        self.gathered_input = gathered
+        rows = gathered.size(0) // workspace.world
+        self.local_input = gathered.narrow(0, workspace.rank * rows, rows)
+
+    def __call__(self, rhs, out):
+        # Only the prepared local slice may alias communication storage.
+        _check_ag_storage(self.workspace, (rhs,), out)
+        if rhs.size(0) != self.n:
+            raise ValueError("projection width differs from the prepared plan")
+        cpp._bf16_all_gather_gemm_nt(self.local_input, rhs, out, self.workspace._context,
+                                     interleave=self.interleave, projection=True)
+
+
 class GemmAllGatherWorkspace:
     """Collective workspace for AllGather projections.
 
@@ -389,6 +405,17 @@ class GemmAllGatherWorkspace:
         self._context = cpp._GemmAGContext(self.device.index, self.rank, self.world, num_max_rows, k,
                                            precision, n or 0, compute_sms, backend, self._storage, tile, chunk_rows)
         torch.cuda.current_stream(self.device).synchronize()
+
+    def prepare_bf16_projection(self, m, n, *, interleave=False):
+        """Bind a dense CE projection collectively before capture, or return None.
+
+        Write local_input, call the projection with (weight, out), then consume
+        gathered_input in rank order before reusing the workspace. Interleave
+        writes output row (rank, i) at i * world + rank for regular CP shards.
+        """
+        gathered = self._context.bf16_projection_input(m, n)
+        if gathered is not None:
+            return _Bf16AGProjection(self, gathered, n, interleave)
 
     def _retire(self):
         if self._context is None:

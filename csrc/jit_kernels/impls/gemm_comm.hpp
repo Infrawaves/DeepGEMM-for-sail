@@ -1667,7 +1667,7 @@ struct Bf16GemmAGExchange {
 struct Bf16GemmAGWorkspace final {
     int rank = 0, world = 0;
     Bf16GemmAGConfig plan;
-    bool warmed[2] = {};
+    bool warmed[4] = {};
     torch::Tensor resident_state;
     std::optional<torch::Tensor> partials;
     std::shared_ptr<GemmAGTransport> transport;
@@ -1679,7 +1679,7 @@ struct Bf16GemmAGWorkspace final {
         return order.ranks ? "two_stage" : "one_stage";
     }
 
-    GemmAGResources run(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out, bool launch, bool buffered);
+    GemmAGResources run(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out, bool launch, bool buffered, bool interleave);
 };
 
 using GemmAGWorkspace = std::variant<Bf16GemmAGWorkspace, Fp8GemmAGWorkspace>;
@@ -1747,13 +1747,36 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
         });
     }
 
+    // The general AG API may select resident or weight exchange for the
+    // same shape. Only a prepared projection owns a packed CE input slot.
+    std::map<std::pair<int, int>, Bf16GemmAGWorkspace> projections;
+
+    // Prime the CE queues before the caller writes the local slice. Priming
+    // itself exchanges short shards through the same symmetric allocation.
+    std::optional<torch::Tensor> bf16_projection_input(int m, int n) {
+        if (!transport || kind != GemmCommKind::BF16 || m <= 0 || m > max_rows || m % world ||
+            n <= 0 || n % 2 || backend != "auto" || recorded_tile || recorded_chunk || compute_sms)
+            return std::nullopt;
+        const auto key = std::make_pair(m, n);
+        if (!projections.count(key)) {
+            require_gemm_ag_warmup();
+            bool policies = false;
+            const auto native = get_bf16_gemm_ag_native_config(m, n, k, std::nullopt, &policies);
+            auto plan = bf16_dense_ce_config({m, n, k}, {native}, policies);
+            plan.projection = true;
+            projections.emplace(key, prepare_bf16(plan, {m, n, k}, true));
+        }
+        transport->initialize_transport();
+        return transport->payloads[rank].narrow(0, 0, int64_t(m) * k).view({m, k});
+    }
+
     Bf16GemmAGWorkspace prepare_bf16(const Bf16GemmAGConfig& plan, GemmCommShape shape, bool automatic) {
         const bool candidate = automatic && plan.route != Bf16GemmAGRoute::WeightExchange;
         const bool two_stage = candidate && order.ranks;
         storage.owner.attr("check_plan")(shape.m, shape.n, shape.k, plan.b_n_major, plan.selected, plan.resident, rank_order, two_stage,
                                          int(plan.route), plan.block_k, plan.weight_stages, plan.chunk_rows,
                                          plan.warp_k, plan.vector_store, plan.persistent,
-                                         plan.buffered_output, plan.schedule.overlap_on,
+                                         plan.buffered_output, plan.projection, plan.schedule.overlap_on,
                                          plan.schedule.memory_policy.b_cache_policy, plan.schedule.memory_policy.nonpersistent);
         TORCH_CHECK(storage.ce_available || plan.route == Bf16GemmAGRoute::Resident,
                     "BF16 AllGather plan requires the HGGC copy-engine extension, but a rank lacks a supported CE ABI");
@@ -1806,18 +1829,26 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
 
 inline GemmAGResources bf16_gemm_ag(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out,
                                     GemmAGContext& ctx, GemmCommShape shape,
-                                    const std::optional<GemmCommTileConfig>& configs, int chunk_rows, bool launch, bool b_n_major) {
+                                    const std::optional<GemmCommTileConfig>& configs, int chunk_rows, bool launch,
+                                    bool b_n_major, bool interleave = false, bool projection = false) {
     launch = launch && !is_compile_only();
     const auto [lhs, rhs, target] = prepare_bf16_comm_operands(a, b, out, launch);
-    auto& p = std::get<Bf16GemmAGWorkspace>(ctx.get(shape, configs, chunk_rows, b_n_major));
-    // Both epilogues share one collective allocation. Each must be warmed before capture.
+    auto& p = projection ? ctx.projections.at({shape.m, shape.n}) :
+        std::get<Bf16GemmAGWorkspace>(ctx.get(shape, configs, chunk_rows, b_n_major));
+    if (projection) {
+        const auto* base = p.transport->payloads[ctx.rank].data_ptr<at::BFloat16>();
+        TORCH_CHECK(lhs.data_ptr() == base + int64_t(ctx.rank) * a.numel(),
+                    "prepared projection requires its exact local input slot");
+    }
+    // The same shape can use either CuteFree store or the aligned buffered kernel.
     const bool buffered = p.plan.buffered_output && bf16_buffered_aligned(lhs, rhs, target);
     const bool dense_ce = p.plan.route == Bf16GemmAGRoute::CopyEngine;
+    TORCH_CHECK(!interleave || dense_ce, "Interleave requires a dense CE projection");
     const bool aligned = reinterpret_cast<uintptr_t>(target.data_ptr()) % 16 == 0;
-    auto& warmed = p.warmed[dense_ce ? int(buffered) : int(aligned)];
+    auto& warmed = p.warmed[dense_ce ? 2 * int(buffered) + int(interleave) : int(aligned)];
     if (!warmed) require_gemm_ag_warmup();
     auto resources = launch_gemm_ag(ctx, shape, launch, configs, chunk_rows, bf16_ag_route_name(p.plan.route),
-                                    [&] { return p.run(lhs, rhs, target, launch, buffered); }, p.strategy_name(), b_n_major);
+                                    [&] { return p.run(lhs, rhs, target, launch, buffered, interleave); }, p.strategy_name(), b_n_major);
     if (launch) {
         // Weight exchange already writes the result through ATen copy_.
         finish_bf16_comm_output(out, target, p.plan.route != Bf16GemmAGRoute::WeightExchange);
