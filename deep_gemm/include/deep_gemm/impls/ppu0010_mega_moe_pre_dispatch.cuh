@@ -175,13 +175,4 @@ __global__ void ppu0010_mega_moe_pre_dispatch(
     }
 }
 
-template <int Hidden, int Threads>
-__global__ void mega_moe_clear_tail(int4* output, const int32_t* valid_token_count) {
-    static_assert(Hidden % 8 == 0);
-    if (static_cast<int32_t>(blockIdx.x) < *valid_token_count) return;
-    auto* row = output + uint64_t(blockIdx.x) * (Hidden / 8);
-    #pragma unroll
-    for (int i = threadIdx.x; i < Hidden / 8; i += Threads) row[i] = make_int4(0, 0, 0, 0);
-}
-
 }  // namespace deep_gemm
