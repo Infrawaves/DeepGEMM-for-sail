@@ -78,6 +78,32 @@ uses OneStage CuteFree with the requested tile, chunk and CU overrides.
 All BF16 activation CE plans clear binary readiness words during prepare.
 Resident kernels and weight exchange have separate compute paths.
 
+### K3 attention-input projection
+
+An attention-residual producer can write directly to the local slice of
+the CE workspace. Prepare each shape in the same order on all ranks during
+eager warmup. This API binds CE even for shapes whose ordinary AG route would
+use resident or weight exchange, since the next projection needs the full
+input. Both CuteFree and BufferedOutput support CP stores. M must be a positive
+multiple of the group size within capacity. For example, TP8 M=8200 uses
+1,025 rows per rank. Call the existing gather and projection on a `None` result.
+
+```python
+projection = workspace.prepare_bf16_projection(M, N, interleave=True)
+if projection is not None:
+    normalize_into(projection.local_input)
+    projection(weight, out)
+    # The optional narrow gate projection still reads rank-major input.
+    deep_gemm.bf16_gemm_nt_interleaved(projection.gathered_input, gate_weight, gate_out, group.size())
+```
+
+With `interleave=True`, output row `i * group.size() + rank` uses local row
+`i` from that rank. Omit it for TP rank-major output. Both views alias shared
+storage. Finish reading them on the calling stream before reusing the workspace.
+Warm up the complete operation for each output order before Graph capture.
+Query the prepared plan with `workspace._context.bf16_route(M, N, projection=True)`.
+The ordinary AG plan for the same shape is cached independently.
+
 ### Two-stage BF16 AllGather on M890
 
 Set `DG_AG_2STAGE` identically on all ranks before creating a TP8 BF16
@@ -104,8 +130,8 @@ permuted device assignments.
 
 * CE keeps the existing two-die streams and chunk readiness words. The
   forwarding stream waits on the local first-hop word, then pushes to the
-  final destination. The original prepare clears the flags.
-  External CuteFree inputs and partial
+  final destination. The original prepare clears the flags. Prepared inputs
+  already occupy the local slice. External CuteFree inputs and partial
   BufferedOutput shards are staged there on the calling stream.
 * Resident performs both hops in the same cooperative kernel. A producer
   forwards the same packets it owns on the first hop, using per-producer

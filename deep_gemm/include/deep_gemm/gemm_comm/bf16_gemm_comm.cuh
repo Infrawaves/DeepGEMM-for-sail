@@ -1350,12 +1350,13 @@ struct Bf16AgScheduler : DenseGemmScheduler<BM, BN> {
 };
 
 template <int M, int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages,
-          int World, int ChunkRows, bool TwoStage, bool Overlap, int BCache, bool NonPersistent>
+          int World, int ChunkRows, bool TwoStage, bool Interleave, bool Overlap, int BCache, bool NonPersistent>
 struct DenseBf16AgGemm {
     using Element = cutlass::bfloat16_t;
     using Tag = cutlass::platform::integral_constant<GemmType, GemmType::Normal>;
     using Kernel = BF16GemmCuteFreeKernel<BM, BN, BK, WM, WN, WK, Stages, true, Overlap,
-                                         N % BN == 0, true, Tag, Element, BCache, NonPersistent>;
+                                         N % BN == 0, true, Tag, Element, BCache, NonPersistent,
+                                         false, false, false, false, Interleave ? World : 1>;
     using Scheduler = Bf16AgScheduler<M, World, BM, BN, ChunkRows, TwoStage, true>;
     static constexpr int MaxThreadsPerBlock = Kernel::MaxThreadsPerBlock;
     static constexpr int MinBlocksPerMultiprocessor = Kernel::MinBlocksPerMultiprocessor;
@@ -1370,7 +1371,7 @@ struct DenseBf16AgGemm {
     }
 };
 
-template <int M, int N_, int K_, int Stages, int World, int ChunkRows, bool TwoStage>
+template <int M, int N_, int K_, int Stages, int World, int ChunkRows, bool TwoStage, bool Interleave = false>
 struct BufferedBf16AgGemm {
     static constexpr int N = N_, K = K_;
     using Element = cutlass::bfloat16_t;
@@ -1398,7 +1399,10 @@ struct BufferedBf16AgGemm {
         }
     };
 
-    using Kernel = BufferedBf16Kernel<N, K, Stages, BufferedBf16Epilogue, Input>;
+    template <int WarpM, bool DoubleBuffered>
+    using Store = BufferedBf16Store<WarpM, DoubleBuffered, Interleave ? World : 1,
+                                    Interleave && LM % WarpM == 0>;
+    using Kernel = BufferedBf16Kernel<N, K, Stages, Store, Input>;
     static constexpr int MaxThreadsPerBlock = Kernel::MaxThreadsPerBlock;
     static constexpr int MinBlocksPerMultiprocessor = Kernel::MinBlocksPerMultiprocessor;
 
