@@ -71,7 +71,7 @@ grid policies. The AG scheduler waits for the relevant chunks before the
 first A load, including prefetch issued in the preceding tile.
 
 For equal shards whose height is a partial tile, the scheduler takes a
-common run of complete tiles from each owner in local-first order.
+common run of complete tiles from each owner in local/direct/relay order.
 The remaining global tiles follow in row order. Each boundary tile waits
 for all remote chunks it intersects. When no complete run is possible,
 the dense traversal covers the entire matrix. Neither input nor output
@@ -81,9 +81,54 @@ needs per-owner tile padding.
 The CE kernel name ends in `buffered_output` or `cute_free` according to the actual launch.
 A, B and D must all be 16-byte aligned for BufferedOutput. Warm both paths
 before capture if a workspace will see varying alignment. Explicit CE replay
-uses CuteFree with the requested tile, chunk and CU overrides.
+uses OneStage CuteFree with the requested tile, chunk and CU overrides.
 All BF16 activation CE plans clear binary readiness words during prepare.
 Resident kernels and weight exchange have separate compute paths.
+
+### Two-stage BF16 AllGather on M890
+
+Set `DG_AG_2STAGE` identically on all ranks before creating a TP8 BF16
+workspace. It is read once. Existing workspaces and captured Graphs retain
+their original strategy.
+
+| Value | Behavior |
+| --- | --- |
+| `0` | Original one-stage communication, without ICN discovery |
+| `auto` (default) | Use two-stage push on supported paired four-card cliques, with one-stage fallback |
+| `1` | Require two-stage for automatic TP8 BF16 CE and resident plans. Reject an unsupported topology before transfer |
+
+The ordinary shape heuristic still selects CE, resident or weight exchange.
+Weight exchange, explicit replay overrides, TP2/4 and FP8 retain their
+existing behavior. Check `show_log=1` or `actual_plan.ag_strategy` in the
+BF16 benchmark along with `route`. A shape-only query cannot discover the
+process group's physical connectivity.
+
+The workspace matches active HGML ICN endpoints to TP ranks by PCI address.
+Each card sends its input to three neighbors within its clique and one
+matched card across cliques. Those neighbors forward the three remaining
+sources over direct links. Output stays in original source order even with
+permuted device assignments.
+
+* CE keeps the existing two-die streams and chunk readiness words. The
+  forwarding stream waits on the local first-hop word, then pushes to the
+  final destination. The original prepare clears the flags.
+  External CuteFree inputs and partial
+  BufferedOutput shards are staged there on the calling stream.
+* Resident performs both hops in the same cooperative kernel. A producer
+  forwards the same packets it owns on the first hop, using per-producer
+  epochs even for a single wave. Cross-rank tiles keep their original
+  continuous row ranges. This path does not require a CE extension.
+
+HGRTC uses the existing BF16 pair-store epilogue. On SDK 2.2 the runtime
+compiler can split the vector-store shuffles across disjoint lane masks.
+The default HGCC path retains its original vector stores.
+
+For a paired TP8 node, the following smoke test exercises both paths,
+including retained Graphs, counter wrap and Tiny split-K.
+
+```bash
+DG_AG_2STAGE=1 torchrun --standalone --nproc-per-node=8 -- tests/test_all_gather_gemm.py --precision bf16 --smoke --output results/ag_two_stage.json
+```
 
 ### Copy engine compatibility
 

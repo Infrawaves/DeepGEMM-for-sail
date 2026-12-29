@@ -131,6 +131,12 @@ inline void register_apis(pybind11::module_& m) {
 
     py::class_<GemmAGContext>(m, "_GemmAGContext")
         .def_static("has_copy_engine", &HggcCopyEngine::available)
+        .def_static("icn_neighbors", &hggc_icn_neighbors)
+        .def("bf16_route", [](const GemmAGContext& ctx, int m, int n) {
+            const auto& ws = std::get<Bf16GemmAGWorkspace>(
+                ctx.configs.at(GemmCommKind::BF16, {m, n, ctx.k}, ctx.world, {}));
+            return py::make_tuple(bf16_ag_route_name(ws.plan.route), ws.strategy_name());
+        }, py::arg("m"), py::arg("n"))
         .def(py::init<int, int, int, int, int, const std::string&, int, int, const std::string&, py::object,
                       const std::optional<GemmCommTileConfig>&, int>(),
              py::arg("device"), py::arg("rank"), py::arg("world"), py::arg("max_rows"), py::arg("k"),

@@ -517,6 +517,7 @@ struct AgGemmParams {
     void *output;
     const int64_t *state;
     int rank;
+    uint32_t rank_order = 0;
 };
 
 struct Bf16AgWaveLayout {
@@ -1176,19 +1177,87 @@ struct Bf16AgTileRows {
     }
 };
 
+struct TwoStageAgSchedule {
+    // Within a group visit the same chunk of each owner before advancing M.
+    template <int Owners, int Tiles, int Window>
+    static __device__ __forceinline__ int window(int v, int first, AgTwoStageOrder order) {
+        const int base = v / (Owners * Window) * Window;
+        const int width = min(Window, Tiles - base);
+        const int offset = v - base * Owners;
+        return order[first + offset / width] * Tiles + base + offset % width;
+    }
+
+    template <int LM, int BM, int ChunkRows>
+    static __device__ __forceinline__ int row(int tile, uint32_t ranks) {
+        static_assert(LM % BM == 0 && ChunkRows % BM == 0);
+        constexpr int T = LM / BM, U = ChunkRows / BM, G = AgTwoStageOrder::Group;
+        const AgTwoStageOrder order{ranks};
+        if (tile < T) return order[0] * LM + tile * BM;
+        tile -= T;
+        if (tile < G * T) return window<G, T, U>(tile, 1, order) * BM;
+        return window<G - 1, T, U>(tile - G * T, G + 1, order) * BM;
+    }
+
+    template <class Kernel, int K>
+    static __device__ void push(const AgGemmParams& p, const int64_t* peers, const int64_t* flag_peers,
+                               int64_t phase, int worker, uint32_t epoch) {
+        constexpr int G = AgTwoStageOrder::Group;
+        const AgTwoStageOrder order{p.rank_order};
+        const int capacity = int(p.state[4]);
+        auto flag = [&](int dst, int owner) {
+            return reinterpret_cast<int*>(flag_peers[dst]) + owner * capacity * 32 + worker;
+        };
+        auto send = [&](auto count, auto local, const uint16_t* src, int owner, auto peer) {
+            Kernel::template fanout<decltype(count)::value, decltype(local)::value>(
+                src, owner, peers, phase, worker, peer);
+            Kernel::drain_writes();
+            __syncthreads();
+            if (threadIdx.x < count)
+                Kernel::publish(flag(peer(threadIdx.x), owner), epoch);
+            Kernel::drain_flags();
+            __syncthreads();
+        };
+
+        // Publish all first hops, including self, before waiting on any peer.
+        send(cute::Int<G + 1>{}, cute::true_type{}, static_cast<const uint16_t*>(p.input),
+             p.rank, [&](int i) { return order[i]; });
+
+        // The same worker owns the same packets on every rank. An empty
+        // worker still publishes, since readers acquire every producer word.
+        auto relay = [&](int first, auto count) {
+            const int owner = order.relay_source(first);
+            if (threadIdx.x == 0) {
+                uint32_t observed;
+                do {
+                    asm volatile("ppu.ld.acquire.sys.u32 %0,[%1];" : "=r"(observed)
+                                 : "l"(flag(p.rank, owner)) : "memory");
+                    if (ag_epoch_before(observed, epoch))
+                        asm volatile("ppu.nanosleep.u32 %0;" :: "r"(100));
+                } while (ag_epoch_before(observed, epoch));
+            }
+            __syncthreads();
+            auto src = reinterpret_cast<const uint16_t*>(peers[p.rank]) + phase + int64_t(owner) * Kernel::LM * K;
+            send(count, cute::false_type{}, src, owner, [&](int i) { return order.relay_target(first + i); });
+        };
+        relay(0, cute::Int<G - 2>{});
+        relay(G - 2, cute::Int<1>{});
+    }
+};
+
 // The symmetric input packs the live rows. A tile crossing an owner boundary
 // needs every touched chunk. Keep the dense kernel's global M-tail predicates.
-template <int M, int World, int BM, int BN, int ChunkRows, bool WaitOnFetch = false>
+template <int M, int World, int BM, int BN, int ChunkRows, bool TwoStage, bool WaitOnFetch = false>
 struct Bf16AgScheduler : DenseGemmScheduler<BM, BN> {
     using Base = DenseGemmScheduler<BM, BN>;
     using TileRows = Bf16AgTileRows<M, World, BM, ChunkRows>;
     static constexpr int LM = M / World;
     int rank;
+    uint32_t order;
     const int* flags;
     int capacity;
 
     __device__ Bf16AgScheduler(const DenseGemmTileSchedulerParams& params, const AgGemmParams& p)
-        : Base(params), rank(p.rank) {
+        : Base(params), rank(p.rank), order(p.rank_order) {
         if constexpr (WaitOnFetch) {
             auto peers = reinterpret_cast<const int64_t*>(p.state[1]);
             flags = reinterpret_cast<const int*>(peers[rank]);
@@ -1256,7 +1325,10 @@ struct Bf16AgScheduler : DenseGemmScheduler<BM, BN> {
             } else {
                 Base::get_swizzled_block_idx((World - 1) * T, idx - local_work, mb, nb);
                 mb += T;
-                mb = Bf16AgTileRows<T * BM * World, World, BM, ChunkRows>::swizzle_m(mb, rank);
+                if constexpr (TwoStage)
+                    mb = TwoStageAgSchedule::row<T * BM, BM, ChunkRows>(mb, order) / BM;
+                else
+                    mb = Bf16AgTileRows<T * BM * World, World, BM, ChunkRows>::swizzle_m(mb, rank);
             }
             if constexpr (LM % BM != 0)
                 mb = ((mb / T) * LM + BM - 1) / BM + mb % T;
@@ -1289,14 +1361,14 @@ struct Bf16AgScheduler : DenseGemmScheduler<BM, BN> {
 };
 
 template <int M, int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages,
-          int World, int ChunkRows, bool Overlap, int BCache, bool NonPersistent, bool BMajorN>
+          int World, int ChunkRows, bool TwoStage, bool Overlap, int BCache, bool NonPersistent, bool BMajorN>
 struct DenseBf16AgGemm {
     using Element = cutlass::bfloat16_t;
     using Tag = cutlass::platform::integral_constant<GemmType, GemmType::Normal>;
     using Kernel = BF16GemmCuteFreeKernel<BM, BN, BK, WM, WN, WK, Stages, true, Overlap,
                                          N % BN == 0, true, Tag, Element, BCache, NonPersistent,
                                          false, false, false, BMajorN>;
-    using Scheduler = Bf16AgScheduler<M, World, BM, BN, ChunkRows, true>;
+    using Scheduler = Bf16AgScheduler<M, World, BM, BN, ChunkRows, TwoStage, true>;
     static constexpr int MaxThreadsPerBlock = Kernel::MaxThreadsPerBlock;
     static constexpr int MinBlocksPerMultiprocessor = Kernel::MinBlocksPerMultiprocessor;
 
@@ -1310,7 +1382,7 @@ struct DenseBf16AgGemm {
     }
 };
 
-template <int M, int N_, int K_, int Stages, int World, int ChunkRows>
+template <int M, int N_, int K_, int Stages, int World, int ChunkRows, bool TwoStage>
 struct BufferedBf16AgGemm {
     static constexpr int N = N_, K = K_;
     using Element = cutlass::bfloat16_t;
@@ -1318,7 +1390,7 @@ struct BufferedBf16AgGemm {
     static constexpr int BM = BufferedBf16Kernel<N, K, Stages>::Base::G2SAtomA::kCubeH;
     static constexpr int BN = BufferedBf16Kernel<N, K, Stages>::Base::G2SAtomB::kCubeH;
 
-    using Scheduler = Bf16AgScheduler<M, World, BM, BN, ChunkRows>;
+    using Scheduler = Bf16AgScheduler<M, World, BM, BN, ChunkRows, TwoStage>;
 
     struct Input {
         const Element *local, *gathered, *ptr_B;
@@ -1480,7 +1552,7 @@ struct ResidentTinyBf16Math {
 
 template <bool BMajorN, int M, int N, int K, int World, int BM, int BN, int WM, int WN, int Stages, int CopyCtas, int WeightStages,
           int CuBudget, int BlockK = 64, bool VectorStore = false, int PersistentGrid = 0,
-          int WK = resident_bf16_warp_k((BM / WM) * (BN / WN), BlockK, WM, WN)>
+          int WK = resident_bf16_warp_k((BM / WM) * (BN / WN), BlockK, WM, WN), bool TwoStage = false>
 struct ResidentSerialAgGemm {
     using Params = AgGemmParams;
     using E = cutlass::bfloat16_t;
@@ -1504,7 +1576,7 @@ struct ResidentSerialAgGemm {
     // One resident wave aggregates producer completion. A persistent grid
     // publishes directly so its math waves do not contend on that counter.
     // Tiny split-K reserves the counter line for output completions.
-    static constexpr bool IndividualFlags = Tiny || PersistentGrid > 0;
+    static constexpr bool IndividualFlags = Tiny || PersistentGrid > 0 || TwoStage;
     static constexpr bool CooperativeReady = !Tiny && (Native::kWarpsK > 1 || RowTiles == 1);
 
     static_assert(Grid + (Tiny ? CopyCtas : 0) <= 2 * CuBudget &&
@@ -1564,20 +1636,21 @@ struct ResidentSerialAgGemm {
         }
     }
 
-    static __device__ void fanout(const Params &p, const int64_t *peers, int64_t phase, int worker) {
+    template <int Destinations, bool IncludeSelf, typename Peer>
+    static __device__ void fanout(const uint16_t* source, int owner, const int64_t *peers,
+                                  int64_t phase, int worker, Peer peer_at) {
         const int lane = threadIdx.x % 32;
         constexpr int Packs = LM * K * sizeof(E) / 512, WarpsPerCta = Threads / 32;
         const int first_pack = worker * WarpsPerCta + threadIdx.x / 32;
-        const auto source = static_cast<const uint16_t *>(p.input);
         for (int pack = first_pack; pack < Packs; pack += CopyCtas * WarpsPerCta) {
             if ((reinterpret_cast<uintptr_t>(source) & 511u) == 0) {
                 const uint4 data = __ppu_global_load_bulk_volatile_b32x4(source + pack * 256);
 #pragma unroll
-                for (int step = 0; step < World; ++step) {
-                    const int peer = (p.rank + step) % World;
+                for (int step = 0; step < Destinations; ++step) {
+                    const int peer = peer_at(step);
                     auto target = reinterpret_cast<uint32_t *>(peers[peer]) +
-                        (phase + int64_t(p.rank) * LM * K) / 2 + pack * 128;
-                    if (step == 0)
+                        (phase + int64_t(owner) * LM * K) / 2 + pack * 128;
+                    if (IncludeSelf && step == 0)
                         __ppu_global_store_bulk_volatile_b32x4(target, data);
                     else
                         __ppu_remote_store_bulk_volatile_b32x4(target, data);
@@ -1590,11 +1663,11 @@ struct ResidentSerialAgGemm {
                     const uint32_t bits = uint32_t(source[2 * (offset + lane)]) |
                         (uint32_t(source[2 * (offset + lane) + 1]) << 16);
 #pragma unroll
-                    for (int step = 0; step < World; ++step) {
-                        const int peer = (p.rank + step) % World;
+                    for (int step = 0; step < Destinations; ++step) {
+                        const int peer = peer_at(step);
                         auto target = reinterpret_cast<uint32_t *>(peers[peer]) +
-                            (phase + int64_t(p.rank) * LM * K) / 2 + offset;
-                        if (step == 0)
+                            (phase + int64_t(owner) * LM * K) / 2 + offset;
+                        if (IncludeSelf && step == 0)
                             target[lane] = bits;
                         else
                             __ppu_remote_store_bulk_b32(target, bits);
@@ -1626,7 +1699,13 @@ struct ResidentSerialAgGemm {
         const auto gathered = reinterpret_cast<const E *>(peers[p.rank]) + phase;
         const typename Mainloop::Params ml{gathered, static_cast<const E *>(p.weight), M, N, K, K, BMajorN ? N : K};
         const int index = int(blockIdx.x);
-        const int row = RowTiles == 1 ? 0 : (index / ColumnTiles) * BM;
+        const auto tile_row_at = [&](int tile) {
+            if constexpr (TwoStage && LM % BM == 0)
+                return TwoStageAgSchedule::row<LM, BM, BM>(tile / ColumnTiles, p.rank_order);
+            else
+                return RowTiles == 1 ? 0 : (tile / ColumnTiles) * BM;
+        };
+        const int row = tile_row_at(index);
         const int col = (RowTiles == 1 && Parts == 1 ? index : index % ColumnTiles) * BN;
         const int part = Parts == 1 ? 0 : int(blockIdx.x) / ColumnTiles;
         const int warp = __shfl_sync(0xffffffffu, tid / 32, 0);
@@ -1650,29 +1729,34 @@ struct ResidentSerialAgGemm {
             if (iteration > 2 && tid < 32)
                 wait_flags(flags + done_offset, 32, p.rank, epoch - 2);
             __syncthreads();
-            fanout(p, peers, phase, worker);
-            drain_writes();
-            __syncthreads();
-            if (tid < 32) {
-                if constexpr (IndividualFlags) {
-                    // Each producer releases its own word after all its writes
-                    // drain. Consumers acquire every word for the current epoch.
-                    if (lane < World)
-                        publish(reinterpret_cast<int *>(flag_peers[lane]) + p.rank * capacity * 32 + worker, epoch);
-                    __syncwarp();
-                    drain_flags();
-                } else {
-                    int last = 0;
-                    if (lane == 0) {
-                        auto count = reinterpret_cast<unsigned long long *>(flags + count_offset);
-                        last = atomicAdd(count, 1ULL) + 1ULL == iteration * CopyCtas;
-                    }
-                    last = __shfl_sync(0xffffffffu, last, 0);
-                    if (last) {
+            if constexpr (TwoStage) {
+                TwoStageAgSchedule::push<ResidentSerialAgGemm, K>(p, peers, flag_peers, phase, worker, epoch);
+            } else {
+                fanout<World, true>(static_cast<const uint16_t*>(p.input), p.rank, peers, phase, worker,
+                                    [&](int step) { return (p.rank + step) % World; });
+                drain_writes();
+                __syncthreads();
+                if (tid < 32) {
+                    if constexpr (IndividualFlags) {
+                        // Each producer releases its own word after all its writes
+                        // drain. Consumers acquire every word for the current epoch.
                         if (lane < World)
-                            publish(reinterpret_cast<int *>(flag_peers[lane]) + p.rank * capacity * 32, epoch);
+                            publish(reinterpret_cast<int *>(flag_peers[lane]) + p.rank * capacity * 32 + worker, epoch);
                         __syncwarp();
                         drain_flags();
+                    } else {
+                        int last = 0;
+                        if (lane == 0) {
+                            auto count = reinterpret_cast<unsigned long long *>(flags + count_offset);
+                            last = atomicAdd(count, 1ULL) + 1ULL == iteration * CopyCtas;
+                        }
+                        last = __shfl_sync(0xffffffffu, last, 0);
+                        if (last) {
+                            if (lane < World)
+                                publish(reinterpret_cast<int *>(flag_peers[lane]) + p.rank * capacity * 32, epoch);
+                            __syncwarp();
+                            drain_flags();
+                        }
                     }
                 }
             }
@@ -1721,7 +1805,7 @@ struct ResidentSerialAgGemm {
                 run_tile(row, col);
             } else {
                 for (int tile = index; tile < RowTiles * ColumnTiles; tile += Grid) {
-                    const int next_row = (tile / ColumnTiles) * BM;
+                    const int next_row = tile_row_at(tile);
                     const int next_col = (tile % ColumnTiles) * BN;
                     if (tile != index) {
                         // Join all consumers before the next prologue reuses
