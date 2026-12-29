@@ -205,7 +205,12 @@ struct GemmKernel {
                                        char* smem, ElementOutput const* ptr_C) {
     using Scheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
     Scheduler scheduler(params.scheduler);
+    run(params, smem, ptr_C, scheduler);
+  }
 
+  template <class Scheduler>
+  static __device__ __forceinline__ void run(CommonParams const& params, char* smem,
+                                               ElementOutput const* ptr_C, Scheduler& scheduler) {
     int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x / 32, 0);
     int lane = threadIdx.x % 32;
     int warp_mn  = warp_id % kWarpsMN;

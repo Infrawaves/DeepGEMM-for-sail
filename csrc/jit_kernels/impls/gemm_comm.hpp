@@ -632,7 +632,7 @@ class GemmAGTransport {
     }
 
     Pending enqueue(const torch::Tensor &input, int block_m, int chunk_rows, bool prepared = false,
-                    const std::function<void()> &run_consumer = {}) {
+                    const std::function<void()> &run_consumer = {}, bool stage_local = false) {
         const int rows = input.size(-2), k = input.size(-1);
         if (!prepared)
             prepare(true, ceil_div(rows, chunk_rows));
@@ -659,8 +659,8 @@ class GemmAGTransport {
             ready->block(torch_streams[index]);
         // The local staging copy and peer transfers only read the input.
         // Keep the copy ordered before the consumer on the current stream.
-        if (block_m && rows % block_m) {
-            TORCH_CHECK(input.dim() == 2, "partial AllGather owner requires a matrix");
+        if (stage_local || (block_m && rows % block_m)) {
+            TORCH_CHECK(input.dim() == 2, "AllGather staging requires a matrix");
             payloads[rank].narrow(0, int64_t(rank) * rows * k, int64_t(rows) * k).copy_(input.reshape({-1}), true);
         }
         hggcStreamCaptureStatus capture = hggcStreamCaptureStatusNone;
@@ -874,7 +874,7 @@ inline GemmAGResources launch_gemm_ag(const Context& ctx, GemmCommShape shape, b
         profile.add_params("quantize", ctx.n != 0);
     if (b_n_major)
         profile.add_params("layout", "nn");
-    if (bf16 && ctx.transport && !ctx.transport->retire_during_prepare)
+    if (bf16 && ctx.backend == "ce")
         profile.add_params("backend", "ce");
     if (ctx.compute_sms)
         profile.add_params("compute_sms", ctx.compute_sms);
@@ -1574,13 +1574,13 @@ struct Bf16GemmAGExchange {
 struct Bf16GemmAGWorkspace final {
     int rank = 0, world = 0;
     Bf16GemmAGConfig plan;
-    bool warmed[2] = {false, false};
+    bool warmed[2] = {};
     torch::Tensor resident_state;
     std::optional<torch::Tensor> partials;
     std::shared_ptr<GemmAGTransport> transport;
     std::shared_ptr<Bf16GemmAGExchange> exchange;
 
-    GemmAGResources run(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out, bool launch);
+    GemmAGResources run(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out, bool launch, bool buffered);
 };
 
 using GemmAGWorkspace = std::variant<Bf16GemmAGWorkspace, Fp8GemmAGWorkspace>;
@@ -1597,8 +1597,8 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
           storage{std::move(storage), rank, world, max_rows, k, num_sms} {
         TORCH_CHECK((world == 2 || world == 4 || world == 8) && k > 0, "invalid AllGather context");
         if (kind == GemmCommKind::BF16 && this->storage.ce_available) {
-            transport = this->storage.carrier(max_rows, k).transport(rank, backend == "auto");
-            transport->binary_ready = transport->retire_during_prepare;
+            transport = this->storage.carrier(max_rows, k).transport(rank, true);
+            transport->binary_ready = true;
         } else if (n) {
             const int groups = channelwise() ? 1 : k / 128;
             TORCH_CHECK(int64_t(max_rows / world) * (k + 4LL * groups) <= INT_MAX,
@@ -1646,7 +1646,9 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
     Bf16GemmAGWorkspace prepare_bf16(const Bf16GemmAGConfig& plan, GemmCommShape shape) {
         storage.owner.attr("check_plan")(shape.m, shape.n, shape.k, plan.b_n_major, plan.selected, plan.resident,
                                          int(plan.route), plan.block_k, plan.weight_stages, plan.chunk_rows,
-                                         plan.warp_k, plan.vector_store, plan.persistent, plan.direct_local, plan.local_first);
+                                         plan.warp_k, plan.vector_store, plan.persistent,
+                                         plan.buffered_output, plan.schedule.overlap_on,
+                                         plan.schedule.memory_policy.b_cache_policy, plan.schedule.memory_policy.nonpersistent);
         TORCH_CHECK(storage.ce_available || plan.route == Bf16GemmAGRoute::Resident,
                     "BF16 AllGather plan requires the HGGC copy-engine extension, but a rank lacks a supported CE ABI");
         Bf16GemmAGWorkspace p;
@@ -1697,10 +1699,13 @@ inline GemmAGResources bf16_gemm_ag(const torch::Tensor& a, const torch::Tensor&
     const auto [lhs, rhs, target] = prepare_bf16_comm_operands(a, b, out, launch);
     auto& p = std::get<Bf16GemmAGWorkspace>(ctx.get(shape, configs, chunk_rows, b_n_major));
     // Both epilogues share one collective allocation. Each must be warmed before capture.
-    auto& warmed = p.warmed[reinterpret_cast<uintptr_t>(target.data_ptr()) % 16 == 0];
+    const bool buffered = p.plan.buffered_output && bf16_buffered_aligned(lhs, rhs, target);
+    const bool dense_ce = p.plan.route == Bf16GemmAGRoute::CopyEngine;
+    const bool aligned = reinterpret_cast<uintptr_t>(target.data_ptr()) % 16 == 0;
+    auto& warmed = p.warmed[dense_ce ? int(buffered) : int(aligned)];
     if (!warmed) require_gemm_ag_warmup();
     auto resources = launch_gemm_ag(ctx, shape, launch, configs, chunk_rows, bf16_ag_route_name(p.plan.route),
-                                    [&] { return p.run(lhs, rhs, target, launch); }, b_n_major);
+                                    [&] { return p.run(lhs, rhs, target, launch, buffered); }, b_n_major);
     if (launch) {
         // Weight exchange already writes the result through ATen copy_.
         finish_bf16_comm_output(out, target, p.plan.route != Bf16GemmAGRoute::WeightExchange);
@@ -1765,7 +1770,8 @@ inline pybind11::dict inspect_gemm_ag_config(const std::string& kind, int m, int
     const auto& p = std::get<Bf16GemmAGConfig>(selected);
     result["route"] = bf16_ag_route_name(p.route);
     result["selected"] = p.selected;
-    result["native_selected"] = get_bf16_gemm_ag_native_config(m, n, k, configs, nn, m / world);
+    result["native_selected"] = get_bf16_gemm_ag_native_config(m, n, k, configs, nullptr, nn, m / world);
+    result["buffered_output"] = p.buffered_output;
     result["resident"] = p.resident;
     result["block_k"] = p.block_k;
     result["warp_k"] = p.warp_k;
@@ -1773,7 +1779,6 @@ inline pybind11::dict inspect_gemm_ag_config(const std::string& kind, int m, int
     result["weight_stages"] = p.weight_stages;
     result["chunk_rows"] = p.chunk_rows;
     result["vector_store"] = p.vector_store;
-    result["direct_local"] = p.direct_local;
     return result;
 }
 
