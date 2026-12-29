@@ -6,6 +6,8 @@ streams. Warm up before Graph capture and retain workspaces, inputs and outputs
 until pending work and captured graphs using them have been released.
 """
 
+import os
+
 import torch
 import torch.distributed as dist
 
@@ -214,6 +216,67 @@ class _AGBuffer:
         self._owned_ranges.append(_tensor_span(source))
 
 
+def _ag_two_stage_order(neighbors):
+    """Return one shared topology order for all TP ranks, or [] if unmatched.
+
+    On B02 each row is fully connected. The only links between rows are
+    the vertical pairs, so left[i] and right[i] must be direct neighbors.
+
+        left     0   1   2   3
+                 |   |   |   |
+        right    4   5   6   7
+
+    Every rank gets left + right = [0, 1, 2, 3, 4, 5, 6, 7] in this example.
+    C++ make_ag_two_stage_order puts the caller's row first and rotates
+    both rows together so the caller is at slot 0 and its partner at slot 4.
+
+    For rank 0 the order already has the right orientation. Each entry
+    identifies the original shard owner, even when another rank forwards it.
+
+        GEMM group       local |   direct    |  relayed
+        shard owner        0   | 1  2  3  4  | 5  6  7
+        sender to rank 0   -   | 1  2  3  4  | 4  2  3
+
+    The sender row is derived by AgTwoStageOrder's relay rules. For example,
+    shard 5 travels 5 -> 4 -> 0 and still occupies slot 5 in gathered_input.
+    An empty order lets auto fall back to OneStage. A forced TwoStage plan
+    rejects it later in GemmAGContext::prepare_bf16.
+    """
+    if len(neighbors) != 8 or not all(neighbors):
+        return []
+    # neighbors[r] contains rank r's own PCI bus ID followed by one remote
+    # ID per active ICN link. Map IDs to group ranks, ignore devices outside
+    # this TP group and collapse multiple links to the same peer.
+    ranks = {row[0]: rank for rank, row in enumerate(neighbors)}
+    if len(ranks) != len(neighbors):
+        return []
+    edges = [{ranks[peer] for peer in row[1:] if peer in ranks} for row in neighbors]
+
+    # Rank 0 sees {1, 2, 3, 4}. Its three same-row neighbors each share
+    # two neighbors with it (0 and 1 share 2 and 3). Its partner across
+    # the rows shares none (0 and 4), so only 1, 2 and 3 join 0 in left.
+    left = [0] + sorted(peer for peer in edges[0] if edges[0] & edges[peer])
+    if len(left) != 4:
+        return []
+
+    # Remove the left clique from each member's neighbors to find its sole
+    # partner, e.g. edges[0] - group == {4}. Keep right in partner order.
+    group = set(left)
+    right = []
+    for rank in left:
+        pair = edges[rank] - group
+        if len(pair) != 1 or (edges[rank] & group) != group - {rank}:
+            return []
+        right.extend(pair)
+
+    # Verify four distinct partners and the reverse links. Each right rank
+    # must see the other three right ranks and only its partner on the left.
+    other = set(right)
+    if len(other) != len(left) or any(edges[b] != ((other - {b}) | {a}) for a, b in zip(left, right)):
+        return []
+    return left + right
+
+
 class _AGStorage:
     """Keep symmetric handles and local tensors alive independently of plan entries."""
 
@@ -221,16 +284,22 @@ class _AGStorage:
         self.group, self.world, self.device = group, group.size(), device
         self.carriers, self.handles, self.counters = [], [], []
         self.allocations, self.ranges = [], []
+        self.two_stage = '0'
+        self.rank_order = []
 
-    def check_plan(self, *config):
+    def check_plan(self, *config, init=False):
         # Only construction and plan-cache misses enter this collective. A single
         # peer without the private extension disables CE for the whole group.
         configs = [None] * self.world
-        local = (repr(config), cpp._GemmAGContext.has_copy_engine())
+        probe = init and self.two_stage in ('auto', '1')
+        neighbors = cpp._GemmAGContext.icn_neighbors(self.device.index) if probe else None
+        local = (repr((config, self.two_stage)), cpp._GemmAGContext.has_copy_engine(), neighbors)
         dist.all_gather_object(configs, local, group=self.group)
-        if any(plan != local[0] for plan, _ in configs):
+        if any(entry[0] != local[0] for entry in configs):
             raise ValueError("AllGather workspace configurations must match on all ranks")
-        self.ce_available = all(available for _, available in configs)
+        self.ce_available = all(entry[1] for entry in configs)
+        if probe:
+            self.rank_order = _ag_two_stage_order([entry[2] for entry in configs])
 
     def allocate(self, size, clear_from):
         return _AGBuffer(self, size, clear_from)
@@ -272,8 +341,12 @@ class GemmAllGatherWorkspace:
         self.quantize = fixed_shape is not None
         # All modes enter this collective before validation, selection or rendezvous.
         self._storage = _AGStorage(group, self.device)
+        if mode == "bf16" and self.world == 8 and backend == "auto" and not (compute_sms or tile or chunk_rows):
+            self._storage.two_stage = os.getenv("DG_AG_2STAGE", "auto")
         self._storage.check_plan(mode, backend, self.quantize, num_max_rows, k, fixed_shape,
-                                 self.num_sms, compute_sms, tile, chunk_rows)
+                                 self.num_sms, compute_sms, tile, chunk_rows, init=True)
+        if self._storage.two_stage not in ("0", "1", "auto"):
+            raise ValueError("DG_AG_2STAGE must be 0, 1 or auto")
         if mode not in ("bf16", "channelwise", "blockwise"):
             raise ValueError("expected bf16, channelwise or blockwise")
         n = None
