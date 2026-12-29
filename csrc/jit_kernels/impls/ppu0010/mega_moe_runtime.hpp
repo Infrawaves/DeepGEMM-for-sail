@@ -223,30 +223,6 @@ static void mega_moe_pre_dispatch_impl(
     Runtime::launch(runtime, args);
 }
 
-class MegaMoEClearTailRuntime final : public LaunchRuntime<MegaMoEClearTailRuntime> {
-public:
-    static constexpr const char* kName = "mega_moe_clear_tail";
-    struct Args {
-        int hidden;
-        LaunchArgs launch_args;
-        void* output;
-        const int32_t* valid_token_count;
-    };
-
-    static std::string generate_impl(const Args& args) {
-        return fmt::format(R"(
-#include <deep_gemm/impls/ppu0010_mega_moe_pre_dispatch.cuh>
-static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_clear_tail<{}, {}>);
-}}
-)", args.hidden, args.launch_args.block_dim.x);
-    }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.output, args.valid_token_count));
-    }
-};
-
 template <class Scale, class BufferLayout>
 static auto make_mega_moe_scheduler(
     const BufferLayout& buffers, void* base, uint32_t shape_m) {

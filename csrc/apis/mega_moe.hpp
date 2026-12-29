@@ -232,20 +232,6 @@ static const int32_t* check_valid_token_count(const Tensor& count, const Tensor&
     return count.data_ptr<int32_t>();
 }
 
-static void mega_moe_clear_tail(const Tensor& y, const Tensor& valid_token_count) {
-    check_tensor(y, torch::kBFloat16);
-    TORCH_CHECK(y.dim() == 2 && y.size(1) >= 1024 && y.size(1) % 512 == 0 && is_bf16x8_aligned(y.data_ptr()),
-                "expected an aligned BF16 MegaMoE output matrix");
-    const auto count = check_valid_token_count(valid_token_count, y);
-    if (y.size(0) == 0) return;
-    using Runtime = MegaMoEClearTailRuntime;
-    const int hidden = y.size(1);
-    const int threads = std::min(hidden / 16, 256);
-    Runtime::Args args{hidden, {dim3(y.size(0)), dim3(threads), 0}, y.data_ptr(), count};
-    const auto runtime = compiler->build(Runtime::kName, Runtime::generate(args));
-    Runtime::launch(runtime, args);
-}
-
 static void mega_moe_pre_dispatch(
     const torch::Tensor& x,
     const torch::Tensor& topk_idx,
@@ -838,7 +824,6 @@ static void register_apis(pybind11::module_& m) {
           py::arg("x"), py::arg("topk_idx"), py::arg("topk_weights"), py::arg("buf_x"), py::arg("buf_x_sf"),
           py::arg("buf_topk_idx"), py::arg("buf_topk_weights"), py::arg("num_tokens"), py::arg("group_size"),
           py::arg("mma_type"), py::arg("valid_token_count") = py::none());
-    m.def("mega_moe_clear_tail", &mega_moe_clear_tail);
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           pybind11::arg("num_ranks"), pybind11::arg("num_experts"),

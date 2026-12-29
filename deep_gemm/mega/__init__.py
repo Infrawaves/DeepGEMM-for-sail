@@ -15,7 +15,7 @@ from ..utils.math import align, ceil_div
 
 __all__ = [
     "SymmBuffer", "get_symm_buffer_for_mega_moe", "transform_weights_for_mega_moe",
-    "fp4_fp4_mega_moe", "mega_moe_pre_dispatch", "mega_moe_clear_tail",
+    "fp4_fp4_mega_moe", "mega_moe_pre_dispatch",
     "transform_weights_for_fp8_mega_moe", "transform_weights_for_w4a16_mega_moe",
     "fp8_fp8_mega_moe", "bf16_fp4_mega_moe",
     "transform_weights_for_w4a8_mega_moe", "fp8_fp4_mega_moe",
@@ -287,15 +287,6 @@ def mega_moe_pre_dispatch(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
         num_tokens, group_size, _normalize_mma_type(mma_type), valid_token_count)
-
-
-def mega_moe_clear_tail(y: torch.Tensor, valid_token_count: torch.Tensor) -> None:
-    """Zero y[valid_token_count:] in place, leaving the live prefix untouched.
-
-    y is a contiguous BF16 MegaMoE output. The count is an int32 scalar on
-    the same device and can change between graph replays.
-    """
-    _C.mega_moe_clear_tail(y, valid_token_count)
 
 
 def fp4_fp4_mega_moe(
