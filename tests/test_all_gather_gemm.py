@@ -990,6 +990,44 @@ def check_ce_rejection_reuse(group):
     return dict(rejected_consumer_preserves_epoch=True, reuse_after_rejection=True, changed_input_graph=True)
 
 
+def check_buffered_ce_reuse(group):
+    # Keep both output pipelines in the same workspace and replay them in reverse.
+    m, n, k = 8192, 3080, 832
+    plan = inspect_config("bf16", m, n, k, group.size())
+    if not plan["buffered_output"]:
+        return dict(buffered_ce=False)
+    assert not inspect_config("bf16", m, n, k, group.size(), plan["selected"][0])["buffered_output"]
+    rows = m // group.size()
+    ws = workspace(group, "bf16", m, n, k)
+    raw = torch.empty((m, k), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((n, k), device=raw.device, dtype=raw.dtype)
+    output = torch.empty((m, n), device=raw.device, dtype=raw.dtype)
+    graphs = []
+    try:
+        for offset in (0, 1):
+            x = torch.empty(rows * k + offset, device=raw.device, dtype=raw.dtype)[offset:].view(rows, k)
+            x.zero_()
+            execute(ws, "bf16", x, weight, output)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                execute(ws, "bf16", x, weight, output)
+            graphs.append((graph, x))
+        generator = torch.Generator(device=raw.device).manual_seed(3001)
+        for _ in range(3):
+            for graph, x in reversed(graphs):
+                raw.normal_(generator=generator)
+                x.copy_(raw.chunk(group.size())[group.rank()])
+                output.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize()
+                check_output(output, raw @ weight.T)
+        return dict(buffered_ce=True, mixed_alignment=True)
+    finally:
+        graph = None
+        graphs.clear()
+        ws.close()
+
+
 def check_bf16(args, group):
     tp = group.size()
     records = [check_compile_only_release(group), check_generic_reuse(group), check_epoch_wrap(group),
@@ -1011,8 +1049,8 @@ def check_bf16(args, group):
     records.append(check_case(group, args, "bf16", (2048, 1024, 128), wrap=True))
     # Wide projections expose the cost of padding each one-row owner tail.
     records.append(check_case(group, args, "bf16", (tp * 257, 16384, 7168), wrap=True))
-    # Exercise one- and two-row folded tails, including a tail crossing
-    # two independently published CE chunks.
+    # Explicit CuteFree tiles cross shard boundaries and independently
+    # published CE chunks even when chunk_rows differs from block_m.
     for rank_rows, chunk_rows in ((257, 129), (258, 257)):
         shape = (tp * rank_rows, 16384, 7168)
         tile = (deep_gemm.get_num_sms(), 128, 256, 64, 32, 64, 4, (0, 0, 0))
@@ -1045,12 +1083,14 @@ def check_bf16(args, group):
     native = plan["native_selected"]
     if plan["route"] == "ce" and plan["selected"][0][3] == native[0][3]:
         assert plan["selected"][1] == native[1], "CE validation dropped native warp-K partitioning"
-    if plan["route"] == "ce" and 257 >= native[0][1] and 257 % native[0][1] == 1:
-        assert plan["selected"][0][1] <= native[0][1], "tail folding grew an already foldable native tile"
+    if plan["route"] == "ce" and not plan["buffered_output"]:
+        assert plan["selected"] == native, "partial shards must keep the dense CuteFree tile"
     assert inspect_config("bf16", tp * 17, 1030, 16384, tp)["route"] == "ce"
     records.append(check_case(group, args, "bf16", (tp * 17, 1030, 16384), wrap=True))
     if tp == 8:
+        records.append(check_buffered_ce_reuse(group))
         records.append(check_case(group, args, "bf16", (8192, 1024, 512), wrap=True))
+        records.append(check_case(group, args, "bf16", (8216, 1544, 768), wrap=True))
     return records
 
 

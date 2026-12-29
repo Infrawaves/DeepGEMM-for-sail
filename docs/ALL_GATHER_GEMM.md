@@ -55,6 +55,29 @@ preparation uses that executor as well.
 The automatic BF16 path does not call PCCL AllGather for activation payloads.
 Backend, tile, chunk and CU overrides are private replay and test controls.
 
+### BF16 CE compute kernel
+
+Automatic BF16 CE plans share the dense `bf16_gemm_nt` tile selector, K
+pipeline and epilogue. They use the live global M. BufferedOutput keeps its
+cross-tile prefetch, while CuteFree uses the dense overlap, B-cache and
+grid policies. The AG scheduler waits for the relevant chunks before the
+first A load, including prefetch issued in the preceding tile.
+
+For equal shards whose height is a partial tile, the scheduler takes a
+common run of complete tiles from each owner in local-first order.
+The remaining global tiles follow in row order. Each boundary tile waits
+for all remote chunks it intersects. When no complete run is possible,
+the dense traversal covers the entire matrix. Neither input nor output
+needs per-owner tile padding.
+
+`actual_plan.buffered_output` indicates eligibility for aligned inputs.
+The CE kernel name ends in `buffered_output` or `cute_free` according to the actual launch.
+A, B and D must all be 16-byte aligned for BufferedOutput. Warm both paths
+before capture if a workspace will see varying alignment. Explicit CE replay
+uses CuteFree with the requested tile, chunk and CU overrides.
+All BF16 activation CE plans clear binary readiness words during prepare.
+Resident kernels and weight exchange have separate compute paths.
+
 ### Copy engine compatibility
 
 `csrc/utils/hggc_copy_engine.hpp` isolates the private HGGC copy-stream
@@ -132,10 +155,9 @@ validation. Automatic selection considers three families in this order.
 1. Exchange weights and outputs for narrow projections when the current input
    and weights exceed LLC, exchanging them at least halves peer traffic, and
    the rank-major grid covers at least 80% of a CU wave.
-2. Derive the CE tile and publication window from native geometry. Compact
-   padded tiles only within the register and shared-memory budget. This plan
-   can execute directly, and supplies the reference geometry for the resident
-   search.
+2. Use the native dense schedule for CE. For shapes eligible for resident
+   execution, derive the reference wave geometry for the resident search
+   within the register and shared-memory budget.
 3. For bounded, packet-aligned activation shards, evaluate resident peer
    producers. Rank candidates by padded work, CU coverage, operand traffic
    and publication cost. The cooperative grid uses at most one CTA per CU.

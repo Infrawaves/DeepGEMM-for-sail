@@ -26,11 +26,25 @@ inline GemmRSConfig select_gemm_rs_config(GemmCommKind kind, const GemmCommShape
 // Selection is independent of storage, stream state and JIT compilation.
 using GemmAGConfig = std::variant<Bf16GemmAGConfig, Fp8GemmAGConfig>;
 
-inline bool bf16_ag_direct_local(const Bf16GemmAGConfig& plan, GemmCommShape shape, int world) {
-    const auto& [config, wk] = plan.selected;
-    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
-    return Bf16AgWaveLayout(shape.m, shape.n, shape.k, world, sms, bm, bn, bk, wm, wn, wk,
-                            stages, plan.vector_store).enabled;
+// Share the dense NT tile, K pipeline and launch policy across both CE APIs.
+inline Bf16GemmAGConfig bf16_dense_ce_config(GemmCommShape shape, const Bf16GemmAGTile& native,
+                                            bool use_memory_policies, bool automatic = true) {
+    using namespace deep_gemm_bf16_common;
+    const auto [m, n, k] = shape;
+    Bf16GemmAGConfig plan{native};
+    if (automatic) {
+        if (auto buffered = get_bf16_buffered_config(m, n, k)) {
+            plan.buffered_output = true;
+            plan.selected = {*buffered, std::get<3>(*buffered)};
+        }
+        plan.chunk_rows = std::get<1>(plan.selected.first);
+    }
+    auto& [sms, bm, bn, bk, wm, wn, stages, smem] = plan.selected.first;
+    TORCH_CHECK(ceil_div(int64_t(m), int64_t(bm)) * ceil_div(int64_t(n), int64_t(bn)) <= INT_MAX,
+                "AllGather GEMM scheduler exceeds int32 capacity");
+    plan.schedule = dense_bf16_schedule(m, n, k, bm, bn, std::get<0>(smem), sms, get_num_tensor_sms_810e(),
+                                        device_runtime->get_prop()->multiProcessorCount, use_memory_policies);
+    return plan;
 }
 
 inline GemmAGConfig select_gemm_ag_config(GemmCommKind kind, const GemmCommShape& shape, int world,
@@ -41,17 +55,18 @@ inline GemmAGConfig select_gemm_ag_config(GemmCommKind kind, const GemmCommShape
     TORCH_CHECK((world == 2 || world == 4 || world == 8) && m > 0 && m % world == 0,
                 "AllGather requires TP2/4/8 and M divisible by TP");
     if (kind == GemmCommKind::BF16) {
-        const auto native = get_bf16_gemm_ag_native_config(m, n, k, configs);
+        bool policies = false;
+        auto native = get_bf16_gemm_ag_native_config(m, n, k, configs, &policies);
         TORCH_CHECK(backend == "auto" || backend == "ce", "invalid BF16 AllGather backend");
         if (configs || backend == "ce" || compute_sms || chunk_rows) {
-            Bf16GemmAGConfig plan{native};
-            if (compute_sms) std::get<0>(plan.selected.first) = compute_sms;
+            if (compute_sms) std::get<0>(native.first) = compute_sms;
+            auto plan = bf16_dense_ce_config(shape, native, false, /*automatic=*/false);
             if (chunk_rows) plan.chunk_rows = chunk_rows;
             return plan;
         }
         auto plan = select_bf16_gemm_ag_config(m, n, k, world, native, ce_available);
-        plan.local_first = true;
-        plan.direct_local = bf16_ag_direct_local(plan, shape, world);
+        if (plan.route == Bf16GemmAGRoute::CopyEngine)
+            return bf16_dense_ce_config(shape, native, policies);
         return plan;
     }
     const bool channelwise = kind == GemmCommKind::FP8Channelwise;

@@ -7,7 +7,7 @@ namespace deep_gemm {
 // A distinct early-producer schedule leaves the legacy mainloop header and
 // every fallback JIT dependency untouched. Share its fragment loads, copy/MMA
 // atoms and Params; retain only the different producer/wait/carry orchestration.
-template <int WarpM, int Stages>
+template <int WarpM, int Stages, class Input = void>
 struct BufferedBf16Mainloop {
   using Element = cutlass::bfloat16_t;
   using G2S = copy::AiuG2SAtom<Element, 256, 64>;
@@ -16,7 +16,7 @@ struct BufferedBf16Mainloop {
   using Legacy = mainloop::Mainloop<Element, G2S, G2S, S2RA, S2RB,
       mma::Bf16MmaAtom, 256, 256, 64, WarpM, 64, 64, Stages, true, true>;
   using WarpCoord = typename Legacy::WarpCoord;
-  using Params = typename Legacy::Params;
+  using Params = cutlass::platform::conditional_t<cutlass::platform::is_same_v<Input, void>, typename Legacy::Params, Input>;
   static constexpr int R = WarpM / 16;
   static constexpr int Prefetch = Stages - 1;
   static_assert((Stages == 3 || Stages == 4) && (WarpM == 48 || WarpM == 64),
@@ -59,12 +59,16 @@ struct BufferedBf16Mainloop {
     pairs<0>(smem, next, wa, wb, ba, bb, acc, ar, br);
   }
 
+  template <bool Prefix = false>
   static __device__ __forceinline__ void issue_buffered_stage(
       char* smem, int warp, Params const& p, int m, int n, int stage, int k) {
     if (warp == 0) {
       auto* a = reinterpret_cast<Element*>(smem);
       auto* b = a + Stages * 256 * 64;
-      G2S::load(a + stage * 256 * 64, p.ptr_A, p.M, p.lda, m, k);
+      if constexpr (cutlass::platform::is_same_v<Input, void>)
+        G2S::load(a + stage * 256 * 64, p.ptr_A, p.M, p.lda, m, k);
+      else
+        p.template load_a<G2S, Prefix>(a + stage * 256 * 64, m, k);
       G2S::load(b + stage * 256 * 64, p.ptr_B, p.N, p.ldb, n, k);
     }
   }
@@ -73,7 +77,7 @@ struct BufferedBf16Mainloop {
       char* smem, int warp, Params const& p, int m, int n) {
     #pragma unroll
     for (int s = 0; s < Prefetch; ++s) {
-      issue_buffered_stage(smem, warp, p, m, n, s, s * 64);
+      issue_buffered_stage<true>(smem, warp, p, m, n, s, s * 64);
       cutlass::arch::cp_async_fence();
     }
   }
@@ -93,7 +97,7 @@ struct BufferedBf16Mainloop {
       const int write = (stage + Prefetch) % Stages;
       if (!issue && prefetch_next) {
         const int prefix = iter - (tiles - Prefetch);
-        issue_buffered_stage(smem, warp, p, next_m, next_n, prefix, prefix * 64);
+        issue_buffered_stage<true>(smem, warp, p, next_m, next_n, prefix, prefix * 64);
       }
       if (issue) issue_buffered_stage(smem, warp, p, m, n, write, load * 64);
       cutlass::arch::cp_async_fence();
@@ -178,7 +182,8 @@ using BufferedBf16Epilogue = BufferedBf16Store<WarpM, DoubleBuffered, 1>;
 // Reuse the existing atoms, Params ABI and scheduler for arbitrary M tails
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
 // prefetched prefix across the epilogue.
-template <int N, int K, int Stages, template <int, bool> class BufferedEpilogue = BufferedBf16Epilogue>
+template <int N, int K, int Stages, template <int, bool> class BufferedEpilogue = BufferedBf16Epilogue,
+          class Input = void>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
     cutlass::platform::integral_constant<GemmType, GemmType::Normal>> {
@@ -187,7 +192,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
   using Element = cutlass::bfloat16_t;
   using Params = typename Base::Params;
   template <int WarpM>
-  using Loop = BufferedBf16Mainloop<WarpM, Stages>;
+  using Loop = BufferedBf16Mainloop<WarpM, Stages, Input>;
   static constexpr bool kDouble = Stages == 3;
   static constexpr int kPrefetch = Stages - 1;
   static constexpr int kScratch = kPrefetch * 256 * 64 * sizeof(Element);
@@ -215,11 +220,24 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     release_output(warp);
   }
 
+  static __device__ __forceinline__ typename Loop<48>::Params tail_params(
+      Params const& p, typename Loop<64>::Params const& q) {
+    if constexpr (cutlass::platform::is_same_v<Input, void>)
+      return {p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
+    else
+      return q;
+  }
+
   __device__ void operator()(Params const& p, char* smem, const Element* c = nullptr) {
     using Scheduler = DenseGemmScheduler<256, 256>;
     Scheduler scheduler(p.scheduler);
+    run(p, smem, c, scheduler, {p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb});
+  }
+
+  template <class Scheduler>
+  static __device__ __forceinline__ void run(Params const& p, char* smem, const Element* c,
+                                              Scheduler& scheduler, typename Loop<64>::Params const& q) {
     const int warp = __shfl_sync(0xffffffffU, threadIdx.x / 32, 0), lane = threadIdx.x % 32;
-    typename Loop<64>::Params q{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
     uint32_t mb = 0, nb = 0;
     bool valid = scheduler.fetch_next_work(mb, nb);
     int m = int(mb) * 256, n = int(nb) * 256;
@@ -247,7 +265,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
       if (valid) {
         // Four physical warp rows compute 48 rows each for the 144-row tail.
         // All 512 threads still participate in every pipeline/release barrier.
-        typename Loop<48>::Params tail{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
+        auto tail = tail_params(p, q);
         uint32_t ta[2][3][4], tb[2][4][4];
         bool registers_ready = false;
         while (n < p.N) {
@@ -269,7 +287,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
         const bool next = scheduler.fetch_next_work(mb, nb);
         const int next_m = int(mb) * 256, next_n = int(nb) * 256;
         if (compact) {
-          typename Loop<48>::Params tail{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
+          auto tail = tail_params(p, q);
           float acc[3][4][8] = {};
           Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
               ta, tb, ready, ready && previous_compact, kCarry && next, next_m, next_n);
