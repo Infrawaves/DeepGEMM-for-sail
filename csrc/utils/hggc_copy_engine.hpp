@@ -2,8 +2,14 @@
 
 #include <cstdint>
 #include <cstring>
+#include <dlfcn.h>
+#include <string>
+#include <vector>
 #include <hggc.h>
 #include <hggc_runtime_api.h>
+#if __has_include(<hgml.h>)
+#include <hgml.h>
+#endif
 #include <c10/util/Exception.h>
 #include "exception.hpp"
 
@@ -62,5 +68,44 @@ class HggcCopyEngine {
         DG_HGGC_DRIVER_CHECK(api->hint(handle, Peer, channel));
     }
 };
+
+// The first PCI ID identifies this rank. Resolve both local and remote IDs
+// through HGML: HGGC uses a different width for the PCI domain.
+inline std::vector<std::string> hggc_icn_neighbors(int device) {
+#if __has_include(<hgml.h>)
+    static void* lib = dlopen("libhgml.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return {};
+    static auto init = reinterpret_cast<decltype(&hgmlInit_v2)>(dlsym(lib, "hgmlInit_v2"));
+    static auto handle = reinterpret_cast<decltype(&hgmlDeviceGetHandleByPciBusId)>(
+        dlsym(lib, "hgmlDeviceGetHandleByPciBusId"));
+    static auto pci = reinterpret_cast<decltype(&hgmlDeviceGetPciInfo)>(dlsym(lib, "hgmlDeviceGetPciInfo"));
+    static auto state = reinterpret_cast<decltype(&hgmlDeviceGetIcnLinkState)>(
+        dlsym(lib, "hgmlDeviceGetIcnLinkState"));
+    static auto type = reinterpret_cast<decltype(&hgmlDeviceGetIcnLinkRemoteDeviceType)>(
+        dlsym(lib, "hgmlDeviceGetIcnLinkRemoteDeviceType"));
+    static auto remote = reinterpret_cast<decltype(&hgmlDeviceGetIcnLinkRemotePciInfo)>(
+        dlsym(lib, "hgmlDeviceGetIcnLinkRemotePciInfo"));
+    static const bool available = init && handle && pci && state && type && remote && init() == HGML_SUCCESS;
+    if (!available) return {};
+
+    char bus[64];
+    hgmlDevice_t dev;
+    hgmlPciInfo_t info{};
+    if (hggcDeviceGetPCIBusId(bus, sizeof(bus), device) != hggcSuccess ||
+        handle(bus, &dev) != HGML_SUCCESS || pci(dev, &info) != HGML_SUCCESS) return {};
+    std::vector<std::string> ids{info.busId};
+    for (unsigned link = 0; link < HGML_ICNLINK_MAX_LINKS; ++link) {
+        hgmlEnableState_t active;
+        if (state(dev, link, &active) != HGML_SUCCESS || active != HGML_FEATURE_ENABLED) continue;
+        hgmlIntIcnLinkDeviceType_t peer;
+        if (type(dev, link, &peer) != HGML_SUCCESS || peer != HGML_ICNLINK_DEVICE_TYPE_PPU ||
+            remote(dev, link, &info) != HGML_SUCCESS) return {};
+        ids.emplace_back(info.busId);
+    }
+    return ids;
+#else
+    return {};
+#endif
+}
 
 } // namespace deep_gemm

@@ -379,6 +379,14 @@ def check_case(group, args, mode, shape, route="auto", *, wrap=False, source_off
     reference(raw, weight, expected, mode)
     # Lazy collective workspace setup belongs outside the payload guard.
     execute(ws, mode, x, weight, output, **options)
+    actual = {}
+    if mode == "bf16" and not options:
+        path, strategy = ws._context.bf16_route(m, n)
+        actual = dict(path=path, ag_strategy=strategy)
+        if world == 8 and route == "auto" and "DG_AG_2STAGE" not in os.environ:
+            assert ws._storage.two_stage == "auto"
+        if ws._storage.two_stage == "1" and path in ("resident", "ce"):
+            assert strategy == "two_stage"
     fused()
     torch.cuda.synchronize()
     check_output(output, expected)
@@ -526,7 +534,7 @@ def check_case(group, args, mode, shape, route="auto", *, wrap=False, source_off
     else:
         raise AssertionError("closed workspace was accepted")
     return dict(precision=mode, shape=shape, rank=rank, route=route, workspace=type(ws).__name__,
-                epoch_wrap=wrap, mixed_graphs=True, changed_weights=True, canaries=True)
+                epoch_wrap=wrap, mixed_graphs=True, changed_weights=True, canaries=True, **actual)
 
 
 def quantize_channelwise_reference(x):
@@ -1105,7 +1113,110 @@ def check_ce_rejection_reuse(group):
     return dict(rejected_consumer_preserves_epoch=True, reuse_after_rejection=True, changed_input_graph=True)
 
 
+def check_two_stage_topology():
+    from deep_gemm.gemm_comm import _ag_two_stage_order
+
+    # Logical ranks need not follow PCI enumeration. ICN2 reports each neighbor twice.
+    for order in (list(range(8)), [0, 5, 7, 2, 1, 3, 6, 4]):
+        graph = [[i] for i in range(8)]
+        for pos, rank in enumerate(order):
+            group = order[pos // 4 * 4:pos // 4 * 4 + 4]
+            graph[rank].extend([i for i in group + [order[pos ^ 4]] if i != rank] * 2)
+        got = _ag_two_stage_order(graph)
+        assert got[:4] == sorted(order[:4])
+        assert all((order.index(a) ^ 4) == order.index(b) for a, b in zip(got[:4], got[4:]))
+        graph[0] = [peer for peer in graph[0] if peer != order[4]]
+        assert not _ag_two_stage_order(graph)
+    assert not _ag_two_stage_order([[r] + list(range(8)) for r in range(8)])
+    assert not _ag_two_stage_order([[]] * 8)
+
+
+def check_buffered_ce_reuse(group):
+    # Keep both output pipelines in the same workspace and replay them in reverse.
+    m, n, k = 8192, 3080, 832
+    plan = inspect_config("bf16", m, n, k, group.size())
+    if not plan["buffered_output"]:
+        return dict(buffered_ce=False)
+    assert not inspect_config("bf16", m, n, k, group.size(), plan["selected"][0])["buffered_output"]
+    rows = m // group.size()
+    ws = workspace(group, "bf16", m, n, k)
+    raw = torch.empty((m, k), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((n, k), device=raw.device, dtype=raw.dtype)
+    output = torch.empty((m, n), device=raw.device, dtype=raw.dtype)
+    graphs = []
+    try:
+        for offset in (0, 1):
+            x = torch.empty(rows * k + offset, device=raw.device, dtype=raw.dtype)[offset:].view(rows, k)
+            x.zero_()
+            execute(ws, "bf16", x, weight, output)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                execute(ws, "bf16", x, weight, output)
+            graphs.append((graph, x))
+        generator = torch.Generator(device=raw.device).manual_seed(3001)
+        for _ in range(3):
+            for graph, x in reversed(graphs):
+                raw.normal_(generator=generator)
+                x.copy_(raw.chunk(group.size())[group.rank()])
+                output.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize()
+                check_output(output, raw @ weight.T)
+        return dict(buffered_ce=True, mixed_alignment=True)
+    finally:
+        graph = None
+        graphs.clear()
+        ws.close()
+
+
+def check_bf16_projection(group):
+    # Use exact integer products to check rank/CP order across both math
+    # pipelines. The local height may be smaller than or straddle a tile.
+    tp, k = group.size(), 7168
+    shapes = [(512, 6144), (2048, 6144), (3072, 6288), (8200, 6144), (16000, 6288)]
+    ws = workspace(group, "bf16", max(m for m, _ in shapes), None, k)
+    rng = torch.Generator(device=ws.device).manual_seed(98221 + group.rank())
+    graph = None
+    try:
+        for m, n in shapes:
+            x = torch.empty((m // tp, k), device=ws.device, dtype=torch.bfloat16)
+            a = torch.empty((m, k), device=ws.device, dtype=x.dtype)
+            b = x.new_empty((n, k)).random_(-1, 2, generator=rng)
+            storage = x.new_full((m * n + 128,), 11)
+            out = storage[64:-64].view(m, n)
+            for cp in (False, True):
+                projection = ws.prepare_bf16_projection(m, n, interleave=cp)
+                assert projection is not None
+                x.random_(-1, 2, generator=rng)
+                projection.local_input.copy_(x)
+                projection(b, out)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    projection.local_input.copy_(x)
+                    projection(b, out)
+                for _ in range(2):
+                    x.random_(-1, 2, generator=rng)
+                    out.fill_(float("nan"))
+                    graph.replay()
+                    dist.all_gather_into_tensor(a, x, group=group)
+                    assert torch.equal(projection.gathered_input, a)
+                    expected = a @ b.T
+                    if cp:
+                        expected = expected.view(tp, -1, n).transpose(0, 1).reshape(m, n)
+                    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                    assert (storage[:64] == 11).all() and (storage[-64:] == 11).all()
+                graph = None
+            # External input and the prepared slot have independent plans.
+            execute(ws, "bf16", x, b, out)
+            check_output(out, a @ b.T)
+        return dict(projection_shapes=shapes, cp=True, changed_input_graph=True)
+    finally:
+        graph = None
+        ws.close()
+
+
 def check_bf16(args, group):
+    check_two_stage_topology()
     tp = group.size()
     records = [check_compile_only_release(group), check_generic_reuse(group), check_epoch_wrap(group),
                check_ce_rejection_reuse(group)]
@@ -1126,8 +1237,8 @@ def check_bf16(args, group):
     records.append(check_case(group, args, "bf16", (2048, 1024, 128), wrap=True))
     # Wide projections expose the cost of padding each one-row owner tail.
     records.append(check_case(group, args, "bf16", (tp * 257, 16384, 7168), wrap=True))
-    # Exercise one- and two-row folded tails, including a tail crossing
-    # two independently published CE chunks.
+    # Explicit CuteFree tiles cross shard boundaries and independently
+    # published CE chunks even when chunk_rows differs from block_m.
     for rank_rows, chunk_rows in ((257, 129), (258, 257)):
         shape = (tp * rank_rows, 16384, 7168)
         tile = (deep_gemm.get_num_sms(), 128, 256, 64, 32, 64, 4, (0, 0, 0))
@@ -1160,12 +1271,16 @@ def check_bf16(args, group):
     native = plan["native_selected"]
     if plan["route"] == "ce" and plan["selected"][0][3] == native[0][3]:
         assert plan["selected"][1] == native[1], "CE validation dropped native warp-K partitioning"
-    if plan["route"] == "ce" and 257 >= native[0][1] and 257 % native[0][1] == 1:
-        assert plan["selected"][0][1] <= native[0][1], "tail folding grew an already foldable native tile"
+    if plan["route"] == "ce" and not plan["buffered_output"]:
+        assert plan["selected"] == native, "partial shards must keep the dense CuteFree tile"
     assert inspect_config("bf16", tp * 17, 1030, 16384, tp)["route"] == "ce"
     records.append(check_case(group, args, "bf16", (tp * 17, 1030, 16384), wrap=True))
     if tp == 8:
+        if deep_gemm._C._GemmAGContext.has_copy_engine():
+            records.append(check_bf16_projection(group))
+        records.append(check_buffered_ce_reuse(group))
         records.append(check_case(group, args, "bf16", (8192, 1024, 512), wrap=True))
+        records.append(check_case(group, args, "bf16", (8216, 1544, 768), wrap=True))
     return records
 
 
@@ -1424,12 +1539,16 @@ def benchmark_case(group, args, precision, m):
         graphs["optimized"][0].replay()
         torch.cuda.synchronize()
         check_output(output, expected)
+        plan = None
+        if precision == "bf16":
+            plan = inspect_config("bf16", m, n, k, tp)
+            plan["route"], plan["ag_strategy"] = ws._context.bf16_route(m, n)
         return dict(precision=precision, tp=tp, m=m, n=n, k=k,
                     baseline_us=baseline_us, optimized_us=optimized_us,
                     speedup=baseline_us / optimized_us, samples_us=samples,
                     iterations=args.iterations, repeats=args.repeats, samples=args.samples, captures=captures, capture_medians_us={name: [statistics.median(samples[name][i::captures]) for i in range(captures)] for name in samples},
                     changed_input_graph=True, workspace=type(ws).__name__,
-                    actual_plan=inspect_config("bf16", m, n, k, tp) if precision == "bf16" else None)
+                    actual_plan=plan)
     finally:
         single_calls.clear()
         graphs.clear()
@@ -1523,7 +1642,15 @@ def main():
                 print("CHECK", precision, flush=True)
                 if args.smoke:
                     if precision == "bf16":
-                        cases = [((tp * 7, 1280, 4096), "auto"), ((tp * 65, 256, 7168), "auto")]
+                        if tp == 8 and os.getenv("DG_AG_2STAGE") == "1":
+                            # Regular and persistent resident, Tiny with/without split-K,
+                            # then single- and multi-chunk CE with an N tail.
+                            cases = [(shape, "auto") for shape in (
+                                (640, 256, 7168), (512, 12288, 512), (8, 256, 7168),
+                                (16, 256, 7168), (2048, 6144, 7168), (4096, 6288, 7168),
+                                (8192, 6144, 7168), (8192, 3080, 832))]
+                        else:
+                            cases = [((tp * 7, 1280, 4096), "auto"), ((tp * 65, 256, 7168), "auto")]
                     else:
                         cases = [((tp * 2, 256, 7168), "auto"), ((tp * 65, 10240, 3072), "auto"),
                                  ((tp * 256, 4096, 4096), "packet"), ((tp * 257, 4096, 4096), "native")]

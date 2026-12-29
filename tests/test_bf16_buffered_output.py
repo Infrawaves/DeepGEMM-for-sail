@@ -87,6 +87,18 @@ def route(a,b,d,buffered,configs=None):
     assert ('[DenseGemm_BF16_Buffered:]' in launched) == buffered, launched
 
 
+@pytest.mark.parametrize("m,buffered", [(4096, False), (8192, True), (16384, True)])
+def test_ag_uses_dense_buffered_policy(m, buffered, monkeypatch):
+    n, k, tp = 6144, 7168, 8
+    if not dg._C._GemmAGContext.has_copy_engine():
+        pytest.skip("requires CE")
+    plan = dg._C._gemm_comm_gemm_ag_config("bf16", m, n, k, tp)
+    assert plan["route"] == "ce"
+    assert plan["buffered_output"] == buffered
+    monkeypatch.setenv("DG_BF16_ADAPTIVE", "0")
+    assert not dg._C._gemm_comm_gemm_ag_config("bf16", m, n, k, tp)["buffered_output"]
+
+
 def existing_output(a, b, d):
     # A restricted CU budget selects the existing kernel for the same inputs.
     old = dg.get_num_sms()

@@ -150,42 +150,63 @@ inline void bf16_gemm_rs(const torch::Tensor& a, const torch::Tensor& b, const t
 }
 
 
-class Bf16GemmAGRuntime final : public LaunchRuntime<Bf16GemmAGRuntime> {
+class Bf16GemmAGDenseRuntime final : public LaunchRuntime<Bf16GemmAGDenseRuntime> {
   public:
     struct Args {
         LaunchArgs launch_args;
         AgGemmParams kernel_params;
         GemmCommTileConfig config;
         int m, n, k, wk, world, chunk_rows;
-        bool wait_data;
-        bool local_first, deferred_retire, vector_store, b_n_major;
+        bool b_n_major, interleave;
+        DenseBf16Schedule schedule;
     };
+    static constexpr const char* name = "ppu0015_ce_all_gather_gemm_cute_free";
+
     static auto compile_key(const Args& a) {
-        return std::make_tuple(a.config, a.m, a.n, a.k, a.wk, a.world, a.chunk_rows,
-                               a.wait_data, a.local_first, a.deferred_retire, a.vector_store, a.b_n_major);
-    }
-    static std::string kernel_name(const Args& a) {
-        if (!a.wait_data)
-            return "ppu0015_dma_all_gather_gemm_compute_only";
-        // Complete tiles can reuse matrix operands without extending the
-        // live ranges of masked loads and stores in the trailing tiles.
-        const bool unmasked = a.m % std::get<1>(a.config) == 0 && a.n % std::get<2>(a.config) == 0 &&
-                              a.k % std::get<3>(a.config) == 0;
-        return unmasked ? "ppu0015_dma_all_gather_gemm_unmasked" : "ppu0015_dma_all_gather_gemm";
+        return std::make_tuple(a.config, a.m, a.n, a.k, a.wk, a.world, a.chunk_rows, a.b_n_major,
+                               a.kernel_params.rank_order != 0, a.interleave, a.schedule.overlap_on,
+                               a.schedule.memory_policy.b_cache_policy, a.schedule.memory_policy.nonpersistent);
     }
     static std::string generate_impl(const Args& a) {
         const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = a.config;
         return fmt::format(R"(
 #include <deep_gemm/gemm_comm/bf16_gemm_comm.cuh>
-using Kernel=deep_gemm::gemm_comm::AgGemm<{18},{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{17}>;
-extern "C" __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock,1)
-void {16}(Kernel::Params p) {{ extern __shared__ char smem[]; Kernel{{}}(p,smem); }}
+using Kernel = deep_gemm::gemm_comm::DenseBf16AgGemm<{}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                                                    {}, {}, {}, {}, {}, {}, {}, {}>;
+extern "C" __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
+void {}(deep_gemm::gemm_comm::AgGemmParams p) {{
+    extern __shared__ char smem[];
+    Kernel{{}}(p, smem);
+}}
 )", a.m, a.n, a.k, bm, bn, bk, wm, wn, a.wk, stages, a.world, a.chunk_rows,
-            a.wait_data ? "true" : "false", a.local_first ? "true" : "false",
-            a.deferred_retire ? "true" : "false", a.vector_store ? "true" : "false", kernel_name(a), sms, a.b_n_major);
+            a.kernel_params.rank_order != 0, a.interleave, a.schedule.overlap_on,
+            a.schedule.memory_policy.b_cache_policy, a.schedule.memory_policy.nonpersistent, a.b_n_major, name);
     }
     static void launch_impl(const KernelHandle& k, const LaunchConfigHandle& c, const Args& a) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(k, c, a.kernel_params));
+    }
+};
+
+class Bf16GemmAGBufferedRuntime final : public LaunchRuntime<Bf16GemmAGBufferedRuntime> {
+  public:
+    using Args = Bf16GemmAGDenseRuntime::Args;
+    static constexpr const char* name = "ppu0015_ce_all_gather_gemm_buffered_output";
+
+    static auto compile_key(const Args& a) {
+        return std::make_tuple(a.m, a.n, a.k, std::get<6>(a.config), a.world, a.chunk_rows,
+                               a.kernel_params.rank_order != 0, a.interleave);
+    }
+    static std::string generate_impl(const Args& a) {
+        return fmt::format(R"(
+#include <deep_gemm/gemm_comm/bf16_gemm_comm.cuh>
+using Kernel = deep_gemm::gemm_comm::BufferedBf16AgGemm<{}, {}, {}, {}, {}, {}, {}, {}>;
+extern "C" __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
+void {}(deep_gemm::gemm_comm::AgGemmParams p) {{
+    extern __shared__ char smem[];
+    Kernel{{}}(p, smem);
+}}
+)", a.m, a.n, a.k, std::get<6>(a.config), a.world, a.chunk_rows,
+            a.kernel_params.rank_order ? "true" : "false", a.interleave, name);
     }
 };
 
@@ -256,11 +277,12 @@ inline auto prepare_rank_major_bf16_gemm_nt(const torch::Tensor& a, const torch:
 }
 
 inline auto prepare_bf16_gemm_ag_kernel(const torch::Tensor& input, const torch::Tensor& weight, const torch::Tensor& out,
-                                   const torch::Tensor& state, int rank, int world,
-                                   const std::pair<GemmCommTileConfig, int>& selected, int chunk_rows,
-                                   bool wait_data = true, bool local_first = false, bool deferred_retire = false,
-                                   bool vector_store = false, bool b_n_major = false) {
-    TORCH_CHECK(input.dim() == 2 && weight.dim() == 2 && out.dim() == 2 && input.size(0) > 0 && chunk_rows > 0 &&
+                                        const torch::Tensor& state, int rank, int world, const Bf16GemmAGConfig& plan,
+                                        AgTwoStageOrder order, bool buffered, bool interleave) {
+    const auto& [config, wk] = plan.selected;
+    const auto& schedule = plan.schedule;
+    const bool b_n_major = plan.b_n_major;
+    TORCH_CHECK(input.dim() == 2 && weight.dim() == 2 && out.dim() == 2 && input.size(0) > 0 && plan.chunk_rows > 0 &&
                     (world == 2 || world == 4 || world == 8) && rank >= 0 && rank < world,
                 "invalid AllGather GEMM arguments");
     const int64_t m64 = input.size(0) * world, n64 = weight.size(b_n_major ? 1 : 0), k64 = input.size(1);
@@ -275,7 +297,6 @@ inline auto prepare_bf16_gemm_ag_kernel(const torch::Tensor& input, const torch:
                     state.numel() == 5,
                 "invalid AllGather GEMM state");
     const int m = m64, n = n64, k = k64;
-    const auto& [config, wk] = selected;
     const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
     TORCH_CHECK(sms > 0 && sms <= get_num_sms() && bm > 0 && bn > 0 && bk > 0 && wm > 0 && wn > 0 && wk > 0 &&
                     bm % wm == 0 && bn % wn == 0 && wm % 16 == 0 && wn % 16 == 0 &&
@@ -285,44 +306,21 @@ inline auto prepare_bf16_gemm_ag_kernel(const torch::Tensor& input, const torch:
     const int threads = (bm / wm) * (bn / wn) * (bk / wk) * 32;
     TORCH_CHECK(threads > 0 && threads <= device_runtime->get_prop()->maxThreadsPerBlock,
                 "AllGather GEMM tile exceeds thread capacity");
-    const int64_t tiles = int64_t((m + int64_t(bm) - 1) / bm) * ((n + int64_t(bn) - 1) / bn);
-    TORCH_CHECK(tiles <= INT_MAX, "AllGather GEMM scheduler exceeds int32 capacity");
-    const bool aligned_output = (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) == 0;
-    // Preserve the planner's owner-wave choice; other tiles pack output in
-    // registers. Each bounded store contains eight aligned BF16 elements.
-    const bool planned_vector_store = vector_store && wait_data && bk == wk && aligned_output && n % 8 == 0 &&
-        std::get<0>(smem) + 512 * (threads / 32) <= gemm_comm_smem_capacity();
-    const bool owner_wave = wait_data && deferred_retire &&
-        Bf16AgWaveLayout(m, n, k, world, sms, bm, bn, bk, wm, wn, wk, stages, planned_vector_store).enabled;
-    const bool use_vector_store = wait_data && bk == wk && aligned_output && n % 8 == 0 && !owner_wave;
-    const int dynamic_shared = std::get<0>(smem);
-    TORCH_CHECK(dynamic_shared <= gemm_comm_smem_capacity(), "AllGather GEMM output scratch exceeds capacity");
-    Bf16GemmAGRuntime::Args a{{dim3(sms), dim3(threads), dynamic_shared},
-                          {input.data_ptr(), weight.data_ptr(), out.data_ptr(), state.data_ptr<int64_t>(), rank},
-                          config,
-                          m,
-                          n,
-                          k,
-                          wk,
-                          world,
-                          chunk_rows,
-                          wait_data,
-                          local_first,
-                          deferred_retire,
-                          use_vector_store,
-                          b_n_major};
-    auto kernel = compiler->build_cached<Bf16GemmAGRuntime>(Bf16GemmAGRuntime::kernel_name(a), a);
-    // Geometry belongs to the resource planner. Compiler occupancy determines
-    // the launch grid without a second, hidden tile-selection policy.
-    const auto& actual = a.config;
-    const int actual_bm = std::get<1>(actual), actual_bn = std::get<2>(actual);
-    const bool local_wave = wait_data && deferred_retire &&
-        Bf16AgWaveLayout(m, n, k, world, sms, actual_bm, actual_bn, bk, std::get<4>(actual),
-                        std::get<5>(actual), wk, stages, a.vector_store).enabled;
-    const int work = ceil_div(m, actual_bm) * ceil_div(n, actual_bn);
-    a.launch_args.grid_dim.x = get_gemm_comm_grid(kernel, a.launch_args, local_wave ? std::max(work, sms) : work);
-    TORCH_CHECK(a.launch_args.grid_dim.x > 0, "AllGather GEMM cannot reside");
-    return GemmCommLaunchPlan<Bf16GemmAGRuntime>{std::move(a), std::move(kernel), sms};
+    Bf16GemmAGDenseRuntime::Args a{
+        {dim3(sms), dim3(threads), std::get<0>(smem)},
+        {input.data_ptr(), weight.data_ptr(), out.data_ptr(), state.data_ptr<int64_t>(), rank, order.ranks},
+        config, m, n, k, wk, world, plan.chunk_rows, b_n_major, interleave, schedule};
+    std::shared_ptr<KernelRuntime> kernel;
+    if (buffered) {
+        kernel = compiler->build_cached<Bf16GemmAGBufferedRuntime>(Bf16GemmAGBufferedRuntime::name, a);
+        a.launch_args.grid_dim.x = get_gemm_comm_grid(kernel, a.launch_args, schedule.num_tiles);
+        TORCH_CHECK(a.launch_args.grid_dim.x > 0, "AllGather GEMM cannot reside");
+    } else {
+        kernel = compiler->build_cached<Bf16GemmAGDenseRuntime>(Bf16GemmAGDenseRuntime::name, a);
+        a.launch_args.grid_dim.x = schedule.memory_policy.nonpersistent ? schedule.num_tiles :
+            std::min(schedule.num_tiles, schedule.blocks_per_wave);
+    }
+    return GemmCommLaunchPlan<Bf16GemmAGDenseRuntime>{std::move(a), std::move(kernel), sms};
 }
 
 class Bf16GemmAGResidentRuntime final : public LaunchRuntime<Bf16GemmAGResidentRuntime> {
@@ -343,21 +341,21 @@ class Bf16GemmAGResidentRuntime final : public LaunchRuntime<Bf16GemmAGResidentR
     static auto compile_key(const Args& args) {
         return std::tuple_cat(std::make_tuple(args.m, args.n, args.k, args.world), args.tile,
                               std::make_tuple(args.weight_stages, args.block_k, args.vector_store, args.persistent_grid,
-                                              args.num_sms, args.warp_k, args.b_n_major));
+                                              args.num_sms, args.warp_k, args.b_n_major, args.kernel_params.gemm.rank_order != 0));
     }
 
     static std::string generate_impl(const Args& args) {
         const auto& [bm, bn, wm, wn, stages, copies] = args.tile;
         return fmt::format(R"(
 #include <deep_gemm/gemm_comm/bf16_gemm_comm.cuh>
-using Kernel = deep_gemm::gemm_comm::ResidentSerialAgGemm<{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}{}>;
+using Kernel = deep_gemm::gemm_comm::ResidentSerialAgGemm<{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}>;
 extern "C" __global__ __launch_bounds__(Kernel::Threads, 1)
 void ppu0015_resident_serial_all_gather_gemm(deep_gemm::gemm_comm::ResidentBf16Params p) {{
     extern __shared__ __align__(128) char smem[];
     Kernel{{}}(p.gemm, smem, p.partials);
 }}
 )", args.b_n_major, args.m, args.n, args.k, args.world, bm, bn, wm, wn, stages, copies, args.weight_stages, args.num_sms, args.block_k, args.vector_store ? "true" : "false", args.persistent_grid,
-            args.warp_k ? fmt::format(", {}", args.warp_k) : std::string{});
+            args.warp_k, args.kernel_params.gemm.rank_order != 0);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& args) {
@@ -369,7 +367,7 @@ inline GemmAGResources launch_bf16_resident_gemm_ag(
         const torch::Tensor& input, const torch::Tensor& weight, const torch::Tensor& out,
         const torch::Tensor& state, int rank, bool launch, int world, const std::optional<ResidentTile>& tile,
         int weight_stages, int block_k, const std::optional<torch::Tensor>& partials, bool persistent, int warp_k,
-        bool b_n_major) {
+        bool b_n_major, AgTwoStageOrder order) {
     const int sms = get_num_sms();
     TORCH_CHECK(is_ppu1v5_device() && sms > 0 && (world == 2 || world == 4 || world == 8) &&
                     rank >= 0 && rank < world,
@@ -429,11 +427,11 @@ inline GemmAGResources launch_bf16_resident_gemm_ag(
                 "resident serial AllGather GEMM resources unavailable");
     Bf16GemmAGResidentRuntime::Args args{
         {dim3(grid), dim3(threads), shared},
-        {{input.data_ptr(), weight.data_ptr(), out.data_ptr(), state.data_ptr<int64_t>(), rank},
+        {{input.data_ptr(), weight.data_ptr(), out.data_ptr(), state.data_ptr<int64_t>(), rank, order.ranks},
          partials ? partials->data_ptr<float>() : nullptr},
-        int(m), int(n), int(k), world, *tile, weight_stages, block_k, vector_store, persistent_grid, sms, warp_k, b_n_major};
-    const auto kernel =
-        compiler->build_cached<Bf16GemmAGResidentRuntime>("ppu0015_resident_serial_all_gather_gemm", args);
+        int(m), int(n), int(k), world, *tile, weight_stages, block_k, vector_store, persistent_grid, sms, wk, b_n_major};
+    const char* name = "ppu0015_resident_serial_all_gather_gemm";
+    const auto kernel = compiler->build_cached<Bf16GemmAGResidentRuntime>(name, args);
     auto resource_query = args.launch_args;
     resource_query.grid_dim.x = sms;
     // The producer and reader protocols depend on the planned grid. Check
@@ -443,7 +441,8 @@ inline GemmAGResources launch_bf16_resident_gemm_ag(
     return inspect_or_launch_gemm_ag<Bf16GemmAGResidentRuntime>(kernel, args, launch);
 }
 
-inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out, bool launch) {
+inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const torch::Tensor& b,
+                                                const torch::Tensor& out, bool launch, bool buffered, bool interleave) {
     const int sms = get_num_sms();
     if (launch && get_env<int>("show_log", 0)) {
         if (plan.resident) {
@@ -455,7 +454,7 @@ inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const to
     }
     if (plan.route == Bf16GemmAGRoute::Resident)
         return launch_bf16_resident_gemm_ag(a, b, out, resident_state, rank, launch, world, plan.resident,
-                                            plan.weight_stages, plan.block_k, partials, plan.persistent, plan.warp_k, plan.b_n_major);
+                                            plan.weight_stages, plan.block_k, partials, plan.persistent, plan.warp_k, plan.b_n_major, order);
     if (plan.route == Bf16GemmAGRoute::WeightExchange) {
         auto& [weights, outputs, gathered_weights, matrix, send] = *exchange;
         const int rows = a.size(0), n = b.size(0), weight_chunk = n / 2;
@@ -503,22 +502,20 @@ inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const to
         return {0, 0, 0, 0};
     }
     TORCH_CHECK(transport, "BF16 CE execution requires initialized transport");
-    const auto consumer = prepare_bf16_gemm_ag_kernel(a, b, out, transport->state, rank, world, plan.selected,
-                                                    plan.chunk_rows, true, plan.local_first,
-                                                    transport->retire_during_prepare, plan.vector_store, plan.b_n_major);
-    std::optional<GemmAGTransport::Pending> pending;
-    GemmAGResources result{};
-    const auto run_consumer = [&] { result = inspect_or_launch_gemm_ag(consumer, launch); };
-    if (launch) {
-        pending = transport->enqueue(a, plan.direct_local ? 0 : std::get<1>(plan.selected.first), plan.chunk_rows,
-                                     false, run_consumer);
-    } else {
+    const auto consumer = prepare_bf16_gemm_ag_kernel(a, b, out, transport->state, rank, world, plan,
+                                                      order, buffered, interleave);
+    if (!launch) {
         transport->prepare(false);
-        run_consumer();
+        return inspect_or_launch_gemm_ag(consumer, false);
     }
-    if (pending) transport->finish(*pending, transport->retire_during_prepare);
-    else if (transport->finish_kernel)
-        all_gather_epoch(transport->state, rank, world, sms, true, false);
+    GemmAGResources result{};
+    const auto run_consumer = [&] { result = inspect_or_launch_gemm_ag(consumer, true); };
+    // Prepared inputs already occupy their slot. Buffered can read complete
+    // owner tiles directly from an external input.
+    const int block_m = plan.projection ? 0 : std::get<1>(plan.selected.first);
+    auto pending = transport->enqueue(a, block_m, plan.chunk_rows, false, run_consumer, order,
+                                      !plan.projection && !buffered);
+    transport->finish(pending, true);
     return result;
 }
 

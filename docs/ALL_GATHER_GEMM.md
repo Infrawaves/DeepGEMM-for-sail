@@ -62,6 +62,100 @@ preparation uses that executor as well.
 The automatic BF16 path does not call PCCL AllGather for activation payloads.
 Backend, tile, chunk and CU overrides are private replay and test controls.
 
+### BF16 CE compute kernel
+
+Automatic BF16 CE plans share the dense `bf16_gemm_nt` tile selector, K
+pipeline and epilogue. They use the live global M. BufferedOutput keeps its
+cross-tile prefetch, while CuteFree uses the dense overlap, B-cache and
+grid policies. The AG scheduler waits for the relevant chunks before the
+first A load, including prefetch issued in the preceding tile.
+
+For equal shards whose height is a partial tile, the scheduler takes a
+common run of complete tiles from each owner in local/direct/relay order.
+The remaining global tiles follow in row order. Each boundary tile waits
+for all remote chunks it intersects. When no complete run is possible,
+the dense traversal covers the entire matrix. Neither input nor output
+needs per-owner tile padding.
+
+`actual_plan.buffered_output` indicates eligibility for aligned inputs.
+The CE kernel name ends in `buffered_output` or `cute_free` according to the actual launch.
+A, B and D must all be 16-byte aligned for BufferedOutput. Warm both paths
+before capture if a workspace will see varying alignment. Explicit CE replay
+uses OneStage CuteFree with the requested tile, chunk and CU overrides.
+All BF16 activation CE plans clear binary readiness words during prepare.
+Resident kernels and weight exchange have separate compute paths.
+
+### K3 attention-input projection
+
+An attention-residual producer can write directly to the local slice of
+the CE workspace. Prepare each shape in the same order on all ranks during
+eager warmup. This API binds CE even for shapes whose ordinary AG route would
+use resident or weight exchange, since the next projection needs the full
+input. Both CuteFree and BufferedOutput support CP stores. M must be a positive
+multiple of the group size within capacity. For example, TP8 M=8200 uses
+1,025 rows per rank. Call the existing gather and projection on a `None` result.
+
+```python
+projection = workspace.prepare_bf16_projection(M, N, interleave=True)
+if projection is not None:
+    normalize_into(projection.local_input)
+    projection(weight, out)
+    # The optional narrow gate projection still reads rank-major input.
+    deep_gemm.bf16_gemm_nt_interleaved(projection.gathered_input, gate_weight, gate_out, group.size())
+```
+
+With `interleave=True`, output row `i * group.size() + rank` uses local row
+`i` from that rank. Omit it for TP rank-major output. Both views alias shared
+storage. Finish reading them on the calling stream before reusing the workspace.
+Warm up the complete operation for each output order before Graph capture.
+Query the prepared plan with `workspace._context.bf16_route(M, N, projection=True)`.
+The ordinary AG plan for the same shape is cached independently.
+
+### Two-stage BF16 AllGather on M890
+
+Set `DG_AG_2STAGE` identically on all ranks before creating a TP8 BF16
+workspace. It is read once. Existing workspaces and captured Graphs retain
+their original strategy.
+
+| Value | Behavior |
+| --- | --- |
+| `0` | Original one-stage communication, without ICN discovery |
+| `auto` (default) | Use two-stage push on supported paired four-card cliques, with one-stage fallback |
+| `1` | Require two-stage for automatic TP8 BF16 CE and resident plans. Reject an unsupported topology before transfer |
+
+The ordinary shape heuristic still selects CE, resident or weight exchange.
+Weight exchange, explicit replay overrides, TP2/4 and FP8 retain their
+existing behavior. Check `show_log=1` or `actual_plan.ag_strategy` in the
+BF16 benchmark along with `route`. A shape-only query cannot discover the
+process group's physical connectivity.
+
+The workspace matches active HGML ICN endpoints to TP ranks by PCI address.
+Each card sends its input to three neighbors within its clique and one
+matched card across cliques. Those neighbors forward the three remaining
+sources over direct links. Output stays in original source order even with
+permuted device assignments.
+
+* CE keeps the existing two-die streams and chunk readiness words. The
+  forwarding stream waits on the local first-hop word, then pushes to the
+  final destination. The original prepare clears the flags. Prepared inputs
+  already occupy the local slice. External CuteFree inputs and partial
+  BufferedOutput shards are staged there on the calling stream.
+* Resident performs both hops in the same cooperative kernel. A producer
+  forwards the same packets it owns on the first hop, using per-producer
+  epochs even for a single wave. Cross-rank tiles keep their original
+  continuous row ranges. This path does not require a CE extension.
+
+HGRTC uses the existing BF16 pair-store epilogue. On SDK 2.2 the runtime
+compiler can split the vector-store shuffles across disjoint lane masks.
+The default HGCC path retains its original vector stores.
+
+For a paired TP8 node, the following smoke test exercises both paths,
+including retained Graphs, counter wrap and Tiny split-K.
+
+```bash
+DG_AG_2STAGE=1 torchrun --standalone --nproc-per-node=8 -- tests/test_all_gather_gemm.py --precision bf16 --smoke --output results/ag_two_stage.json
+```
+
 ### Copy engine compatibility
 
 `csrc/utils/hggc_copy_engine.hpp` isolates the private HGGC copy-stream
@@ -152,10 +246,9 @@ Automatic selection considers three families in this order.
 1. Exchange weights and outputs for narrow projections when the current input
    and weights exceed LLC, exchanging them at least halves peer traffic, and
    the rank-major grid covers at least 80% of a CU wave.
-2. Derive the CE tile and publication window from native geometry. Compact
-   padded tiles only within the register and shared-memory budget. This plan
-   can execute directly, and supplies the reference geometry for the resident
-   search.
+2. Use the native dense schedule for CE. For shapes eligible for resident
+   execution, derive the reference wave geometry for the resident search
+   within the register and shared-memory budget.
 3. For bounded, packet-aligned activation shards, evaluate resident peer
    producers. Rank candidates by padded work, CU coverage, operand traffic
    and publication cost. The cooperative grid uses at most one CTA per CU.

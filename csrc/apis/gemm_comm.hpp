@@ -73,14 +73,22 @@ inline pybind11::object inspect_gemm_rs_config(const std::string& kind, int m, i
     return type == GemmCommKind::BF16 ? pybind11::cast(selected) : pybind11::cast(selected.first);
 }
 
-template <bool BMajorN>
-inline GemmAGResources bf16_all_gather_gemm(const torch::Tensor& a, const torch::Tensor& b,
-                                           const torch::Tensor& out, GemmAGContext& ctx,
-                                           const std::optional<GemmCommTileConfig>& configs,
-                                           int chunk_rows, bool launch) {
+inline GemmAGResources bf16_all_gather_gemm_nt(const torch::Tensor& a, const torch::Tensor& b,
+                                              const torch::Tensor& out, GemmAGContext& ctx,
+                                              const std::optional<GemmCommTileConfig>& configs,
+                                              int chunk_rows, bool launch, bool interleave, bool projection) {
     TORCH_CHECK(ctx.kind == GemmCommKind::BF16 && chunk_rows >= 0, "invalid BF16 AllGather workspace or chunk size");
-    const auto shape = ctx.validate(a, b, out, BMajorN);
-    return bf16_gemm_ag(a, b, out, ctx, shape, configs, chunk_rows, launch, BMajorN);
+    const auto shape = ctx.validate(a, b, out);
+    return bf16_gemm_ag(a, b, out, ctx, shape, configs, chunk_rows, launch, false, interleave, projection);
+}
+
+inline GemmAGResources bf16_all_gather_gemm_nn(const torch::Tensor& a, const torch::Tensor& b,
+                                              const torch::Tensor& out, GemmAGContext& ctx,
+                                              const std::optional<GemmCommTileConfig>& configs,
+                                              int chunk_rows, bool launch) {
+    TORCH_CHECK(ctx.kind == GemmCommKind::BF16 && chunk_rows >= 0, "invalid BF16 AllGather workspace or chunk size");
+    const auto shape = ctx.validate(a, b, out, true);
+    return bf16_gemm_ag(a, b, out, ctx, shape, configs, chunk_rows, launch, true);
 }
 
 inline GemmAGResources fp8_all_gather_gemm_nt(const std::variant<torch::Tensor, GemmCommFp8Operand>& lhs,
@@ -131,14 +139,22 @@ inline void register_apis(pybind11::module_& m) {
 
     py::class_<GemmAGContext>(m, "_GemmAGContext")
         .def_static("has_copy_engine", &HggcCopyEngine::available)
+        .def_static("icn_neighbors", &hggc_icn_neighbors)
+        .def("bf16_projection_input", &GemmAGContext::bf16_projection_input)
+        .def("bf16_route", [](const GemmAGContext& ctx, int m, int n, bool projection) {
+            const auto& ws = projection ? ctx.projections.at({m, n}) : std::get<Bf16GemmAGWorkspace>(
+                ctx.configs.at(GemmCommKind::BF16, {m, n, ctx.k}, ctx.world, {}));
+            return py::make_tuple(bf16_ag_route_name(ws.plan.route), ws.strategy_name());
+        }, py::arg("m"), py::arg("n"), py::arg("projection") = false)
         .def(py::init<int, int, int, int, int, const std::string&, int, int, const std::string&, py::object,
                       const std::optional<GemmCommTileConfig>&, int>(),
              py::arg("device"), py::arg("rank"), py::arg("world"), py::arg("max_rows"), py::arg("k"),
              py::arg("precision"), py::arg("n"), py::arg("compute_sms"), py::arg("backend"), py::arg("storage"),
              py::arg("tile") = std::nullopt, py::arg("chunk_rows") = 0);
-    m.def("_bf16_all_gather_gemm_nt", &bf16_all_gather_gemm<false>, py::arg("a"), py::arg("b"), py::arg("out"),
-          py::arg("workspace"), py::arg("configs") = std::nullopt, py::arg("chunk_rows") = 0, py::arg("launch") = true);
-    m.def("_bf16_all_gather_gemm_nn", &bf16_all_gather_gemm<true>, py::arg("a"), py::arg("b"), py::arg("out"),
+    m.def("_bf16_all_gather_gemm_nt", &bf16_all_gather_gemm_nt, py::arg("a"), py::arg("b"), py::arg("out"),
+          py::arg("workspace"), py::arg("configs") = std::nullopt, py::arg("chunk_rows") = 0, py::arg("launch") = true,
+          py::arg("interleave") = false, py::arg("projection") = false);
+    m.def("_bf16_all_gather_gemm_nn", &bf16_all_gather_gemm_nn, py::arg("a"), py::arg("b"), py::arg("out"),
           py::arg("workspace"), py::arg("configs") = std::nullopt, py::arg("chunk_rows") = 0, py::arg("launch") = true);
     m.def("_fp8_all_gather_gemm_nt", &fp8_all_gather_gemm_nt, py::arg("a"), py::arg("b"), py::arg("out"),
           py::arg("workspace"), py::arg("configs") = std::nullopt, py::arg("launch") = true);

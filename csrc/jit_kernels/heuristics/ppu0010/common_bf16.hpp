@@ -10,8 +10,10 @@
 #include "../../../utils/system.hpp"
 #include "../../../utils/utils.hpp"
 #include "../runtime.hpp"
+#include "../ppu0015/bf16_buffered_output.hpp"
 #include "gemm_search_space.hpp"
 #include "adaptive_tile_selector.hpp"
+#include "bf16_memory_policy.hpp"
 #include "runtime_lut.hpp"
 #include <deep_gemm/common/fused_gemm_common.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
@@ -1299,6 +1301,33 @@ static int get_tensor_cu_count_810e() {
 
 static int get_num_tensor_sms_810e() {
     return std::min(deep_gemm::get_num_sms(), get_tensor_cu_count_810e());
+}
+
+// The prepared AG input is already a packed dense matrix. Its math kernel
+// uses the same NT tile, warp-K and memory policy as bf16_gemm_nt.
+inline ConfigResult get_dense_bf16_nt_config(int m, int n, int k, int sms, int& warp_k,
+                                              bool& use_memory_policies, bool& from_runtime_lut, bool allow_wave) {
+    auto cfg = get_best_configs(m, n, k, 1, sms, GemmType::Normal, 256, &from_runtime_lut, &warp_k, allow_wave);
+    use_memory_policies = !from_runtime_lut && warp_k > 0 && memory_policies_enabled();
+    if (warp_k <= 0) warp_k = std::get<3>(cfg);
+    return cfg;
+}
+
+// Dense NT and the AllGather consumer share the same automatic overwrite plan.
+inline std::optional<ConfigResult> get_bf16_buffered_config(int m, int n, int k, bool interleave = false,
+                                                              bool tn = false, bool wide = false) {
+    if ((!interleave && !buffered_output_automatic(m, n, k, tn)) || !buffered_output_shape_stages(m, n, k, tn) ||
+        !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
+        return std::nullopt;
+    const auto prop = device_runtime->get_prop();
+    const int sms = get_num_tensor_sms_810e();
+    int stages = buffered_output_stages(m, n, k, sms, prop->multiProcessorCount,
+                                         std::strcmp(prop->name, "ZW-M890P") == 0, true, tn);
+    if (!stages || (!tn && deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
+                                                             deep_gemm_lut::RuntimeLutKind::BF16)))
+        return std::nullopt;
+    if (wide) stages = 4;
+    return ConfigResult{sms, 256, 256, 64, 64, 64, stages, get_smem_config(stages, k, 256, 256, 64)};
 }
 
 // 810E dispatch plans depend on geometry, K alignment and output precision.

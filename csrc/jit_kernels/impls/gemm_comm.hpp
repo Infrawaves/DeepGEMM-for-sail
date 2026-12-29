@@ -6,6 +6,7 @@
 #include <torch/python.h>
 #include "../../jit/kernel_runtime.hpp"
 #include "../../jit/compiler.hpp"
+#include <deep_gemm/gemm_comm/all_gather.cuh>
 #include <deep_gemm/gemm_comm/reduce_scatter.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
 #include "../../utils/exception.hpp"
@@ -83,6 +84,11 @@ class GemmCommConfigCache {
     std::map<Key, Value> entries;
 
   public:
+    // Diagnostics must never trigger a collective configuration exchange.
+    const Value& at(GemmCommKind kind, GemmCommShape shape, int world, const Options& options) const {
+        return entries.at({kind, shape.m, shape.n, shape.k, world, get_num_sms(), options});
+    }
+
     template <class Select>
     Value& get(GemmCommKind kind, GemmCommShape shape, int world, const Options& options, Select&& select) {
         Key key{kind, shape.m, shape.n, shape.k, world, get_num_sms(), options};
@@ -470,6 +476,37 @@ inline void all_gather_epoch(const torch::Tensor &state, int rank, int world, in
         GemmAGEpochRuntime::launch(kernel, a);
 }
 
+// Python's _ag_two_stage_order gives every rank the same two rows. Each row
+// is a four-card clique and each column is a direct link between cliques.
+//
+//     shared order       rank 1 view       rank 4 view
+//      0  1  2  3         1  2  3  0        4  5  6  7
+//      |  |  |  |         |  |  |  |        |  |  |  |
+//      4  5  6  7         5  6  7  4        0  1  2  3
+//
+// Locate the caller by position in order, since rank IDs need not follow
+// the physical layout. Put its row first and rotate BOTH rows by its column.
+// This keeps the caller in slot 0 and its cross-clique partner in slot 4.
+//
+//     slot             0  | 1  2  3  4 | 5  6  7
+//     GEMM group    local |   direct   | relayed
+//     rank 1 owners    1  | 2  3  0  5 | 6  7  4
+//
+// Pack each original shard owner into bits [4*i, 4*i+3] of ranks. The CE
+// relay rules derive the last-hop sender separately. An empty order leaves
+// ranks zero so auto can fall back to OneStage.
+inline AgTwoStageOrder make_ag_two_stage_order(const std::vector<int>& order, int rank) {
+    AgTwoStageOrder result;
+    if (order.empty()) return result;
+    constexpr int group = AgTwoStageOrder::Group;
+    const int pos = std::find(order.begin(), order.end(), rank) - order.begin();
+    for (int i = 0; i < AgTwoStageOrder::World; ++i) {
+        const int base = ((pos / group + i / group) % 2) * group;
+        result.ranks |= uint32_t(order[base + (pos + i) % group]) << (4 * i);
+    }
+    return result;
+}
+
 inline void enqueue_all_gather_copies(const torch::Tensor& input, const torch::Tensor& epoch,
                                       const std::vector<uint64_t> &payloads, const std::vector<uint64_t> &flags,
                                       const std::vector<uint64_t> &streams, int rank, int world, int capacity,
@@ -516,6 +553,54 @@ inline void enqueue_all_gather_copies(const torch::Tensor& input, const torch::T
     }
 }
 
+// send(peer, source) pushes the original shard A[source] from THIS rank to
+// peer. For the shared order above, rank 0 has the following outgoing work.
+//
+//     first hop     A0       0 -> 1, 2, 3, 4
+//     relay         A4       4 -> 0 -> 1, 2
+//                   A1       1 -> 0 -> 4
+//
+// Conversely, rank 0 receives its three relayed shards over these paths.
+//
+//     A5    5 -> 4 -> 0       A6    6 -> 2 -> 0       A7    7 -> 3 -> 0
+//
+// Each chunk stays on one die per hop. For A6 chunk c, rank 2's outgoing
+// CE stream waits on its local ready[6][c], copies A6[c] into rank 0's A6
+// slot, then writes 1 to rank 0's ready[6][c]. Other streams can progress
+// without a stage-wide barrier.
+inline void enqueue_all_gather_copies_two_stage(
+        const torch::Tensor& input, const std::vector<uint64_t>& payloads, const std::vector<uint64_t>& flags,
+        const std::vector<uint64_t>& streams, int rank, int capacity, int chunk_rows, AgTwoStageOrder order) {
+    const int rows = int(input.size(0));
+    const int chunks = ceil_div(int64_t(rows), int64_t(chunk_rows));
+    const size_t row_bytes = input.size(1) * input.element_size();
+    const auto send = [&](int peer, int source) {
+        const bool relay = source != rank;
+        const size_t offset = size_t(source) * rows * row_bytes;
+        const auto src = relay ? HGdeviceptr(payloads[rank]) + offset : HGdeviceptr(input.data_ptr());
+        for (int die = 0; die < 2; ++die) {
+            const auto stream = reinterpret_cast<HGstream>(streams[2 * peer + die]);
+            for (int chunk = int(rank % 2 != die); chunk < chunks; chunk += 2) {
+                const int begin = chunk * chunk_rows;
+                const size_t bytes = std::min(rows - begin, chunk_rows) * row_bytes;
+                const size_t flag = (size_t(source) * capacity + chunk) * 128;
+                // Both relay streams and GEMM may read the same local word.
+                // Only the next collective prepare clears it.
+                if (relay)
+                    DG_HGGC_DRIVER_CHECK(hgStreamWaitValue32(stream, HGdeviceptr(flags[rank]) + flag,
+                                                             1, HG_STREAM_WAIT_VALUE_EQ));
+                DG_HGGC_DRIVER_CHECK(hgMemcpyAsync(HGdeviceptr(payloads[peer]) + offset + begin * row_bytes,
+                                                   src + begin * row_bytes, bytes, stream));
+                DG_HGGC_DRIVER_CHECK(hgStreamWriteValue32(stream, HGdeviceptr(flags[peer]) + flag, 1, 0));
+            }
+        }
+    };
+    // Submit all independent first hops before any stream waits for a peer.
+    for (int i = 1; i <= order.Group; ++i)
+        send(order[i], rank);
+    for (int task = 0; task < order.Group - 1; ++task)
+        send(order.relay_target(task), order.relay_source(task));
+}
 
 inline void require_gemm_ag_warmup() {
     hggcStreamCaptureStatus capture;
@@ -632,7 +717,8 @@ class GemmAGTransport {
     }
 
     Pending enqueue(const torch::Tensor &input, int block_m, int chunk_rows, bool prepared = false,
-                    const std::function<void()> &run_consumer = {}) {
+                    const std::function<void()> &run_consumer = {}, AgTwoStageOrder order = {},
+                    bool stage_local = false) {
         const int rows = input.size(-2), k = input.size(-1);
         if (!prepared)
             prepare(true, ceil_div(rows, chunk_rows));
@@ -650,8 +736,9 @@ class GemmAGTransport {
         ready->record(at::cuda::getCurrentCUDAStream());
         const bool two_dies = ceil_div(rows, chunk_rows) > 1;
         std::vector<int> active;
-        for (int step = 1; step < world; ++step) {
-            const int peer = (rank - step + world) % world;
+        const int peer_count = order.ranks ? order.Group : world - 1;
+        for (int step = 1; step <= peer_count; ++step) {
+            const int peer = order.ranks ? order[step] : (rank - step + world) % world;
             for (int die = 0; die < 2; ++die)
                 if (two_dies || die == rank % 2) active.push_back(2 * peer + die);
         }
@@ -659,8 +746,8 @@ class GemmAGTransport {
             ready->block(torch_streams[index]);
         // The local staging copy and peer transfers only read the input.
         // Keep the copy ordered before the consumer on the current stream.
-        if (block_m && rows % block_m) {
-            TORCH_CHECK(input.dim() == 2, "partial AllGather owner requires a matrix");
+        if (stage_local || (block_m && rows % block_m)) {
+            TORCH_CHECK(input.dim() == 2, "AllGather staging requires a matrix");
             payloads[rank].narrow(0, int64_t(rank) * rows * k, int64_t(rows) * k).copy_(input.reshape({-1}), true);
         }
         hggcStreamCaptureStatus capture = hggcStreamCaptureStatusNone;
@@ -671,9 +758,13 @@ class GemmAGTransport {
         const bool overlap = capture != hggcStreamCaptureStatusNone;
         if (run_consumer && overlap)
             run_consumer();
-        auto epoch = epochs.view(torch::kInt).narrow(0, 0, 1);
-        enqueue_all_gather_copies(input, epoch, addresses, flag_addresses, streams, rank, world, capacity, chunk_rows,
-                                 binary_ready);
+        if (order.ranks) {
+            enqueue_all_gather_copies_two_stage(input, addresses, flag_addresses, streams, rank, capacity, chunk_rows, order);
+        } else {
+            auto epoch = epochs.view(torch::kInt).narrow(0, 0, 1);
+            enqueue_all_gather_copies(input, epoch, addresses, flag_addresses, streams, rank, world, capacity, chunk_rows,
+                                     binary_ready);
+        }
         Pending pending{events, {}, rows, chunk_rows};
         for (int index : active) {
             auto done = events->values[index + 1].get();
@@ -858,11 +949,12 @@ inline void log_gemm_ag_tile(const GemmCommTileConfig& config) {
 template <class Context, class Launch>
 inline GemmAGResources launch_gemm_ag(const Context& ctx, GemmCommShape shape, bool launch,
                                      const std::optional<GemmCommTileConfig>& configs, int chunk_rows,
-                                     const char* route, const Launch& run, bool b_n_major = false) {
+                                     const char* route, const Launch& run, const char* strategy = nullptr, bool b_n_major = false) {
     if (!launch) return run();
     if (get_env<int>("show_log", 0))
-        printf("[AllGatherGemm] rank:%d, TP:%d, problem:[%d, %d, %d], path:%s\n",
-               ctx.rank, ctx.world, shape.m, shape.n, shape.k, route);
+        printf("[AllGatherGemm] rank:%d, TP:%d, problem:[%d, %d, %d], path:%s%s%s\n",
+               ctx.rank, ctx.world, shape.m, shape.n, shape.k, route,
+               strategy ? ", ag_strategy:" : "", strategy ? strategy : "");
     if (!profiling_enabled()) return run();
     const bool bf16 = ctx.kind == GemmCommKind::BF16;
     DgProfParam profile("AllGatherGemm", bf16 ? "bf16" : "fp8");
@@ -870,11 +962,12 @@ inline GemmAGResources launch_gemm_ag(const Context& ctx, GemmCommShape shape, b
         .add_params("m", shape.m).add_params("n", shape.n).add_params("k", shape.k)
         .add_params("tp", ctx.world).add_params("rank", ctx.rank)
         .add_params("num_sms", ctx.num_sms).add_params("route", route);
+    if (strategy) profile.add_params("ag_strategy", strategy);
     if (!bf16)
         profile.add_params("quantize", ctx.n != 0);
     if (b_n_major)
         profile.add_params("layout", "nn");
-    if (bf16 && ctx.transport && !ctx.transport->retire_during_prepare)
+    if (bf16 && ctx.backend == "ce")
         profile.add_params("backend", "ce");
     if (ctx.compute_sms)
         profile.add_params("compute_sms", ctx.compute_sms);
@@ -1574,13 +1667,19 @@ struct Bf16GemmAGExchange {
 struct Bf16GemmAGWorkspace final {
     int rank = 0, world = 0;
     Bf16GemmAGConfig plan;
-    bool warmed[2] = {false, false};
+    bool warmed[4] = {};
     torch::Tensor resident_state;
     std::optional<torch::Tensor> partials;
     std::shared_ptr<GemmAGTransport> transport;
     std::shared_ptr<Bf16GemmAGExchange> exchange;
+    AgTwoStageOrder order;
 
-    GemmAGResources run(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out, bool launch);
+    const char* strategy_name() const {
+        if (plan.route == Bf16GemmAGRoute::WeightExchange) return "weight_exchange";
+        return order.ranks ? "two_stage" : "one_stage";
+    }
+
+    GemmAGResources run(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out, bool launch, bool buffered, bool interleave);
 };
 
 using GemmAGWorkspace = std::variant<Bf16GemmAGWorkspace, Fp8GemmAGWorkspace>;
@@ -1596,9 +1695,14 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
           recorded_tile(tile), recorded_chunk(chunk_rows),
           storage{std::move(storage), rank, world, max_rows, k, num_sms} {
         TORCH_CHECK((world == 2 || world == 4 || world == 8) && k > 0, "invalid AllGather context");
+        if (kind == GemmCommKind::BF16 && world == AgTwoStageOrder::World) {
+            rank_order = this->storage.owner.attr("rank_order").cast<std::vector<int>>();
+            order = make_ag_two_stage_order(rank_order, rank);
+            require_two_stage = this->storage.owner.attr("two_stage").cast<std::string>() == "1";
+        }
         if (kind == GemmCommKind::BF16 && this->storage.ce_available) {
-            transport = this->storage.carrier(max_rows, k).transport(rank, backend == "auto");
-            transport->binary_ready = transport->retire_during_prepare;
+            transport = this->storage.carrier(max_rows, k).transport(rank, true);
+            transport->binary_ready = true;
         } else if (n) {
             const int groups = channelwise() ? 1 : k / 128;
             TORCH_CHECK(int64_t(max_rows / world) * (k + 4LL * groups) <= INT_MAX,
@@ -1637,22 +1741,52 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
                                                   n != 0, storage.ce_available, backend, compute_sms,
                                                   recorded_chunk ? recorded_chunk : chunk_rows, b_n_major);
             if (auto* plan = std::get_if<Bf16GemmAGConfig>(&selected))
-                return prepare_bf16(*plan, shape);
+                return prepare_bf16(*plan, shape, !tile && !chunk_rows);
             return prepare_fp8_gemm_ag(std::get<Fp8GemmAGConfig>(selected), shape, rank, world, channelwise(),
                                        n != 0, storage);
         });
     }
 
-    Bf16GemmAGWorkspace prepare_bf16(const Bf16GemmAGConfig& plan, GemmCommShape shape) {
-        storage.owner.attr("check_plan")(shape.m, shape.n, shape.k, plan.b_n_major, plan.selected, plan.resident,
+    // The general AG API may select resident or weight exchange for the
+    // same shape. Only a prepared projection owns a packed CE input slot.
+    std::map<std::pair<int, int>, Bf16GemmAGWorkspace> projections;
+
+    // Prime the CE queues before the caller writes the local slice. Priming
+    // itself exchanges short shards through the same symmetric allocation.
+    std::optional<torch::Tensor> bf16_projection_input(int m, int n) {
+        if (!transport || kind != GemmCommKind::BF16 || m <= 0 || m > max_rows || m % world ||
+            n <= 0 || n % 2 || backend != "auto" || recorded_tile || recorded_chunk || compute_sms)
+            return std::nullopt;
+        const auto key = std::make_pair(m, n);
+        if (!projections.count(key)) {
+            require_gemm_ag_warmup();
+            bool policies = false;
+            const auto native = get_bf16_gemm_ag_native_config(m, n, k, std::nullopt, &policies);
+            auto plan = bf16_dense_ce_config({m, n, k}, {native}, policies);
+            plan.projection = true;
+            projections.emplace(key, prepare_bf16(plan, {m, n, k}, true));
+        }
+        transport->initialize_transport();
+        return transport->payloads[rank].narrow(0, 0, int64_t(m) * k).view({m, k});
+    }
+
+    Bf16GemmAGWorkspace prepare_bf16(const Bf16GemmAGConfig& plan, GemmCommShape shape, bool automatic) {
+        const bool candidate = automatic && plan.route != Bf16GemmAGRoute::WeightExchange;
+        const bool two_stage = candidate && order.ranks;
+        storage.owner.attr("check_plan")(shape.m, shape.n, shape.k, plan.b_n_major, plan.selected, plan.resident, rank_order, two_stage,
                                          int(plan.route), plan.block_k, plan.weight_stages, plan.chunk_rows,
-                                         plan.warp_k, plan.vector_store, plan.persistent, plan.direct_local, plan.local_first);
+                                         plan.warp_k, plan.vector_store, plan.persistent,
+                                         plan.buffered_output, plan.projection, plan.schedule.overlap_on,
+                                         plan.schedule.memory_policy.b_cache_policy, plan.schedule.memory_policy.nonpersistent);
         TORCH_CHECK(storage.ce_available || plan.route == Bf16GemmAGRoute::Resident,
                     "BF16 AllGather plan requires the HGGC copy-engine extension, but a rank lacks a supported CE ABI");
         Bf16GemmAGWorkspace p;
         p.rank = rank;
         p.world = world;
         p.plan = plan;
+        if (candidate && require_two_stage)
+            TORCH_CHECK(order.ranks, "DG_AG_2STAGE=1 requires two paired four-card ICN cliques");
+        if (two_stage) p.order = order;
         if (plan.route == Bf16GemmAGRoute::Resident) {
             p.resident_state = storage.resident(shape, plan);
             if (plan.block_k == kTinyBf16K && tiny_bf16_parts(shape.m) > 1) {
@@ -1686,21 +1820,35 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
     const std::optional<GemmCommTileConfig> recorded_tile;
     const int recorded_chunk;
     GemmAGStorage storage;
+    std::vector<int> rank_order;
+    AgTwoStageOrder order;
+    bool require_two_stage = false;
     std::shared_ptr<GemmAGTransport> transport;
     std::map<int, std::shared_ptr<Bf16GemmAGExchange>> exchanges;
 };
 
 inline GemmAGResources bf16_gemm_ag(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out,
                                     GemmAGContext& ctx, GemmCommShape shape,
-                                    const std::optional<GemmCommTileConfig>& configs, int chunk_rows, bool launch, bool b_n_major) {
+                                    const std::optional<GemmCommTileConfig>& configs, int chunk_rows, bool launch,
+                                    bool b_n_major, bool interleave = false, bool projection = false) {
     launch = launch && !is_compile_only();
     const auto [lhs, rhs, target] = prepare_bf16_comm_operands(a, b, out, launch);
-    auto& p = std::get<Bf16GemmAGWorkspace>(ctx.get(shape, configs, chunk_rows, b_n_major));
-    // Both epilogues share one collective allocation. Each must be warmed before capture.
-    auto& warmed = p.warmed[reinterpret_cast<uintptr_t>(target.data_ptr()) % 16 == 0];
+    auto& p = projection ? ctx.projections.at({shape.m, shape.n}) :
+        std::get<Bf16GemmAGWorkspace>(ctx.get(shape, configs, chunk_rows, b_n_major));
+    if (projection) {
+        const auto* base = p.transport->payloads[ctx.rank].data_ptr<at::BFloat16>();
+        TORCH_CHECK(lhs.data_ptr() == base + int64_t(ctx.rank) * a.numel(),
+                    "prepared projection requires its exact local input slot");
+    }
+    // The same shape can use either CuteFree store or the aligned buffered kernel.
+    const bool buffered = p.plan.buffered_output && bf16_buffered_aligned(lhs, rhs, target);
+    const bool dense_ce = p.plan.route == Bf16GemmAGRoute::CopyEngine;
+    TORCH_CHECK(!interleave || dense_ce, "Interleave requires a dense CE projection");
+    const bool aligned = reinterpret_cast<uintptr_t>(target.data_ptr()) % 16 == 0;
+    auto& warmed = p.warmed[dense_ce ? 2 * int(buffered) + int(interleave) : int(aligned)];
     if (!warmed) require_gemm_ag_warmup();
     auto resources = launch_gemm_ag(ctx, shape, launch, configs, chunk_rows, bf16_ag_route_name(p.plan.route),
-                                    [&] { return p.run(lhs, rhs, target, launch); }, b_n_major);
+                                    [&] { return p.run(lhs, rhs, target, launch, buffered, interleave); }, p.strategy_name(), b_n_major);
     if (launch) {
         // Weight exchange already writes the result through ATen copy_.
         finish_bf16_comm_output(out, target, p.plan.route != Bf16GemmAGRoute::WeightExchange);
@@ -1765,7 +1913,8 @@ inline pybind11::dict inspect_gemm_ag_config(const std::string& kind, int m, int
     const auto& p = std::get<Bf16GemmAGConfig>(selected);
     result["route"] = bf16_ag_route_name(p.route);
     result["selected"] = p.selected;
-    result["native_selected"] = get_bf16_gemm_ag_native_config(m, n, k, configs, nn, m / world);
+    result["native_selected"] = get_bf16_gemm_ag_native_config(m, n, k, configs, nullptr, nn, m / world);
+    result["buffered_output"] = p.buffered_output;
     result["resident"] = p.resident;
     result["block_k"] = p.block_k;
     result["warp_k"] = p.warp_k;
@@ -1773,7 +1922,6 @@ inline pybind11::dict inspect_gemm_ag_config(const std::string& kind, int m, int
     result["weight_stages"] = p.weight_stages;
     result["chunk_rows"] = p.chunk_rows;
     result["vector_store"] = p.vector_store;
-    result["direct_local"] = p.direct_local;
     return result;
 }
 

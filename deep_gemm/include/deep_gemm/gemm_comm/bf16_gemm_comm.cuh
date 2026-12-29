@@ -13,6 +13,7 @@
 #include <deep_gemm/cute_free/arch/ppu_common.cuh>
 #include <deep_gemm/cute_free/mainloop/mainloop.cuh>
 #include <deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh>
+#include <deep_gemm/impls/bf16_buffered_output.cuh>
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ != 150
 #include <deep_gemm/impls/ppu0010_bf16_gemm_cutlass3.cuh>
 #endif
@@ -516,6 +517,7 @@ struct AgGemmParams {
     void *output;
     const int64_t *state;
     int rank;
+    uint32_t rank_order = 0;
 };
 
 struct Bf16AgWaveLayout {
@@ -555,28 +557,6 @@ struct Bf16AgWaveLayout {
             owner_bn < bn && owner_bn % 64 == 0 &&
             (owner_tasks + sms - 1) / sms <= (world * remote_columns + sms - 1) / sms;
         enabled = paired || split_owner;
-    }
-};
-
-// Fold a short tail from every rank into strided row views. Keep the native
-// warp count while using the smallest legal M rectangle for each view.
-struct Bf16AgRankTailLayout {
-    int rows, block_m, warp_n;
-    bool compact;
-    constexpr Bf16AgRankTailLayout(int m, int n, int k, int world, int bm, int bn,
-                                  int wm, int wn, int bk, int wk)
-        : rows((m / world) % bm), block_m(bm), warp_n(wn), compact(false) {
-        const int warps = (bm / wm) * (bn / wn);
-        for (int row_warps = 1; row_warps <= warps; row_warps *= 2) {
-            if (warps % row_warps || bn % (16 * (warps / row_warps))) continue;
-            block_m = 16 * row_warps;
-            warp_n = bn / (warps / row_warps);
-            break;
-        }
-        compact = m / world >= bm && rows > 0 && rows <= 2 && world <= block_m &&
-            world * rows <= bm && rows * block_m < bm && wk == bk &&
-            world * ((m / world) / bm) <= 16 && int64_t(m / world) * k <= INT32_MAX &&
-            int64_t(m / world) * n <= INT32_MAX;
     }
 };
 
@@ -1123,8 +1103,13 @@ template <class Base> struct AllGatherEpilogue : Base {
             int row, int col, int lane, Element* output, int ldd,
             float const (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
             int max_row = 0, int max_col = 0) {
-        static_assert(std::is_same_v<Element, cutlass::bfloat16_t> && (IsAlignedN || BoundCols) && UsePackedStore);
+        static_assert(cute::is_same_v<Element, cutlass::bfloat16_t> && (IsAlignedN || BoundCols) && UsePackedStore);
         static_assert(kMmaM == 16 && kMmaN == 16 && kThreadsCol == 4 && kAccumPerThread == 8);
+#if defined(__HGGCCC_RTC__)
+        // HGRTC 2.2 splits the cross-lane shuffle by lane parity. Use the
+        // native pair store with this warp's absolute origin.
+        Base::store(row, col, 0, 0, lane, output, ldd, max_row, max_col, accum);
+#else
         const int r = lane / 4, c = lane % 4;
         #pragma unroll
         for (int mi = 0; mi < kMmasPerWarpM; ++mi) {
@@ -1151,6 +1136,7 @@ template <class Base> struct AllGatherEpilogue : Base {
                     __ppu_global_store_b32x4(dst, packed);
             }
         }
+#endif
     }
 };
 
@@ -1159,115 +1145,11 @@ template <class Native> struct AllGatherMath : Native {
     using WarpKReduce = GemmCommWarpKReduce<Native>;
 };
 
-enum class AgGemmRows { All, Local, Remote, Sibling, RemotePairs };
-
-template <bool BMajorN, int M, int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages, int World, int ChunkRows,
-          bool WaitData, int ScheduleN = N, int ColumnOffset = 0, typename BlockSync = mainloop::Bf16GemmCommBlockSync,
-          bool DedicatedAiuProducer = false, AgGemmRows Rows = AgGemmRows::All, int PrefetchedBStages = 0, bool LocalFirst = false, bool DeferredRetire = false, bool VectorStore = false>
-struct Bf16AGGemm {
-    using Tag = std::integral_constant<GemmType, GemmType::Normal>;
-    template <int TileM, int WarpM, int WarpN, int WarpK, int CachePolicy>
-    using MathKernel = BF16GemmCuteFreeKernel<TileM, BN, BK, WarpM, WarpN, WarpK, Stages,
-        true, true, ScheduleN % BN == 0, true, Tag, cutlass::bfloat16_t, CachePolicy, false, false, false, false, BMajorN>;
-    using Native = AllGatherMath<MathKernel<BM, WM, WN, WK, (M <= BM ? 3 : 1)>>;
-    using Mainloop = mainloop::Bf16GemmCommMainloop<cutlass::bfloat16_t, typename Native::G2SAtomA, typename Native::G2SAtomB,
-                                        typename Native::S2RAtomA, typename Native::S2RAtomB, typename Native::MmaAtom,
-                                        BM, BN, BK, WM, WN, WK, Stages, true, true, BlockSync, DedicatedAiuProducer, PrefetchedBStages>;
-    using Element = cutlass::bfloat16_t;
-    using Params = AgGemmParams;
-    static constexpr int MaxThreadsPerBlock = Native::MaxThreadsPerBlock;
+template <int M, int World, int BM, int ChunkRows>
+struct Bf16AgTileRows {
     static constexpr int LM = M / World;
-    static constexpr int ScheduleM =
-        Rows == AgGemmRows::Local || Rows == AgGemmRows::Sibling ? LM :
-        Rows == AgGemmRows::RemotePairs ? M - 2 * LM :
-        Rows == AgGemmRows::Remote ? M - LM : M;
-    static constexpr Bf16AgRankTailLayout RankTail{M, N, K, World, BM, BN, WM, WN, BK, WK};
-    // Full tiles stay within one rank. Strided views fold rank tails without
-    // an extra gather or output-scatter kernel.
-    static constexpr bool FoldRankTails = Rows == AgGemmRows::All && WaitData && LocalFirst &&
-        ScheduleN == N && ColumnOffset == 0 && LM >= BM &&
-        (LM % BM == 1 || (RankTail.compact && !DedicatedAiuProducer)) && World <= BM &&
-        int64_t(LM) * K <= INT32_MAX && int64_t(LM) * N <= INT32_MAX;
-    static constexpr int FullTilesPerRank = LM / BM, FullRowsPerRank = FullTilesPerRank * BM;
-    static constexpr bool SmallFoldedTail = FoldRankTails && RankTail.compact && !DedicatedAiuProducer;
-    // Each trailing row index gets a tile spanning all ranks. Its row
-    // coordinate is the offset in rank zero, with LM as the rank stride.
-    static constexpr int MT = FoldRankTails ? World * FullTilesPerRank + RankTail.rows : (ScheduleM + BM - 1) / BM;
-    static constexpr int NT = (ScheduleN + BN - 1) / BN;
-    __device__ static constexpr bool is_rank_tail(int row) {
-        return FoldRankTails && row >= FullRowsPerRank && row < LM;
-    }
-    static constexpr int TailBM = SmallFoldedTail ? RankTail.block_m : BM;
-    static constexpr int TailWM = SmallFoldedTail ? 16 : WM;
-    static constexpr int TailWN = SmallFoldedTail ? RankTail.warp_n : WN;
-    using TailNative = MathKernel<TailBM, TailWM, TailWN, BK, 1>;
-    using TailMainloop = mainloop::Bf16GemmCommMainloop<cutlass::bfloat16_t,
-        typename TailNative::G2SAtomA, typename TailNative::G2SAtomB,
-        typename TailNative::S2RAtomA, typename TailNative::S2RAtomB, typename TailNative::MmaAtom,
-        TailBM, BN, BK, TailWM, TailWN, BK, Stages, true, true, BlockSync, false, PrefetchedBStages>;
-    static __device__ __forceinline__ typename TailMainloop::Params tail_params(const typename Mainloop::Params& p) {
-        return {p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
-    }
 
-    static_assert(Rows == AgGemmRows::All ||
-                  (Rows == AgGemmRows::RemotePairs ? World % 2 == 0 && BM == 2 * LM : LM % BM == 0));
-    struct LastTileLayout {
-        int block_m = BM, warp_n = WN;
-        bool enabled = false;
-        constexpr LastTileLayout() {
-            constexpr int remainder = M % BM;
-            constexpr int warps = Native::kWarpsMN;
-            if (!remainder || WK != BK || FoldRankTails || DedicatedAiuProducer ||
-                Rows != AgGemmRows::All || ScheduleN != N || ColumnOffset != 0) return;
-            for (int row_warps = 1; row_warps <= warps; ++row_warps) {
-                if (16 * row_warps < remainder || warps % row_warps) continue;
-                const int column_warps = warps / row_warps;
-                if (BN % (16 * column_warps)) continue;
-                const int columns = BN / column_warps;
-                if (columns > 128 || 16 * row_warps >= BM) continue;
-                block_m = 16 * row_warps;
-                warp_n = columns;
-                enabled = true;
-                break;
-            }
-        }
-    };
-    static constexpr LastTileLayout LastTile{};
-    static constexpr int LastRow = M / BM * BM;
-    using LastNative = AllGatherMath<MathKernel<LastTile.block_m, (LastTile.enabled ? 16 : WM),
-                                              LastTile.warp_n, WK, (M <= BM ? 3 : 1)>>;
-    using LastMainloop = mainloop::Bf16GemmCommMainloop<cutlass::bfloat16_t,
-        typename LastNative::G2SAtomA, typename LastNative::G2SAtomB,
-        typename LastNative::S2RAtomA, typename LastNative::S2RAtomB, typename LastNative::MmaAtom,
-        LastTile.block_m, BN, BK, (LastTile.enabled ? 16 : WM), LastTile.warp_n, WK, Stages,
-        true, true, BlockSync, false, PrefetchedBStages>;
-    static __device__ __forceinline__ typename LastMainloop::Params last_params(const typename Mainloop::Params& p) {
-        return {p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
-    }
-    static __device__ __forceinline__ void issue_tile_weights(
-            char* smem, int warp, const typename Mainloop::Params& p, int col, int row) {
-        if constexpr (LastTile.enabled) {
-            if (row == LastRow) {
-                LastMainloop::issue_weight_prologue(smem, warp, last_params(p), col);
-                return;
-            }
-        }
-        Mainloop::issue_weight_prologue(smem, warp, p, col);
-    }
-    static __device__ __forceinline__ void issue_tile_stage0(
-            char* smem, int warp, const typename Mainloop::Params& p, int input_row, int col, int row) {
-        if constexpr (LastTile.enabled) {
-            if (row == LastRow) {
-                LastMainloop::issue_prologue_stage0(smem, warp, last_params(p), input_row, col);
-                return;
-            }
-        }
-        Mainloop::issue_prologue_stage0(smem, warp, p, input_row, col);
-    }
-
-    static constexpr bool InlineRetire = WaitData && !DeferredRetire && Rows == AgGemmRows::All;
-
-    __device__ __forceinline__ int swizzle_m(int row, int rank) {
+    static __device__ __forceinline__ int swizzle_m(int row, int rank) {
         if constexpr (LM % BM == 0) {
             constexpr int LT = LM / BM, RequestedCT = ChunkRows / BM > 0 ? ChunkRows / BM : 1;
             constexpr int CT = RequestedCT < LT ? RequestedCT : LT;
@@ -1277,322 +1159,282 @@ struct Bf16AGGemm {
                 const int u = row - LT, chunk = u / ((World - 1) * CT), within = u % ((World - 1) * CT);
                 return ((rank + 1 + within / CT) % World) * LT + chunk * CT + within % CT;
             }
-            return (row + rank * LT) % MT;
+            return (row + rank * LT) % (World * LT);
         }
         return row;
     }
 
-    __device__ __forceinline__ void operator()(const Params &p, char *smem, int first = -1, int stride = 0) {
-        const auto peers = reinterpret_cast<const int64_t *>(p.state[0]);
-        const auto flag_peers = reinterpret_cast<const int64_t *>(p.state[1]);
-        auto flags = reinterpret_cast<const int *>(flag_peers[p.rank]);
-        auto gathered = reinterpret_cast<const Element *>(peers[p.rank]);
-        const int epoch = int(*reinterpret_cast<const unsigned long long *>(p.state[2]));
-        const int ready_epoch = DeferredRetire ? 1 : epoch;
-        if constexpr (InlineRetire) {
-            if (blockIdx.x == 0 && threadIdx.x == 0)
-                reinterpret_cast<unsigned long long *>(p.state[2])[1] =
-                    (reinterpret_cast<unsigned long long *>(p.state[2])[1] & 0xffffffff00000000ULL) |
-                    uint64_t(gridDim.x);
-        }
-        const int capacity = int(p.state[4]), lane = threadIdx.x % 32;
-        const int warp = __shfl_sync(0xffffffffu, int(threadIdx.x / 32), 0);
-        const int math_warp = warp - (DedicatedAiuProducer ? 1 : 0);
-        const int warp_mn = (DedicatedAiuProducer && warp == 0) ? 0 : math_warp % Native::kWarpsMN;
-        const int warp_k = (DedicatedAiuProducer && warp == 0) ? 1 : math_warp / Native::kWarpsMN;
-        const int warp_row = warp_mn / Native::kWarpsN, warp_col = warp_mn % Native::kWarpsN;
-        // A small column grid with many long-K remote owners benefits from
-        // completing each ready owner before moving to the next one.
-        constexpr bool RankColumns = LocalFirst && Rows == AgGemmRows::All && LM == BM && ChunkRows < BM &&
-            World - 1 >= Stages && NT <= 2 * World && K / BK > Native::kWarpsMN * Stages;
-        DenseGemmScheduler<BM, BN, RankColumns ? 1 : 2> scheduler{
-            DenseGemmTileSchedulerArguments{ScheduleM, ScheduleN, K}};
-        auto prepare_tile = [&](int index, int &row, int &col, typename Mainloop::Params &ml) {
-            uint32_t mr = 0, nr = 0;
-            int scheduled = index;
-            if constexpr (LocalFirst && Rows == AgGemmRows::All && (LM % BM == 0 || FoldRankTails)) {
-                constexpr int LocalTilesM = LM / BM;
-                constexpr int LocalTiles = LocalTilesM * NT;
-                if (scheduled < LocalTiles) {
-                    scheduler.get_swizzled_block_idx(LocalTilesM, scheduled, mr, nr);
-                } else {
-                    scheduler.get_swizzled_block_idx(MT - LocalTilesM, scheduled - LocalTiles, mr, nr);
-                    mr += LocalTilesM;
-                }
-            } else {
-                scheduler.get_swizzled_block_idx(MT, scheduled, mr, nr);
-            }
-            if constexpr (Rows == AgGemmRows::Local) {
-                row = p.rank * LM + int(mr) * BM;
-            } else if constexpr (Rows == AgGemmRows::Sibling) {
-                row = (p.rank ^ 1) * LM + int(mr) * BM;
-            } else if constexpr (Rows == AgGemmRows::RemotePairs) {
-                row = ((p.rank / 2 + 1 + int(mr)) % (World / 2)) * BM;
-            } else if constexpr (Rows == AgGemmRows::Remote) {
-                constexpr int TilesPerRank = LM / BM;
-                const int source = (p.rank + 1 + int(mr) / TilesPerRank) % World;
-                row = source * LM + (int(mr) % TilesPerRank) * BM;
-            } else if constexpr (FoldRankTails) {
-                const int tail = int(mr) - World * FullTilesPerRank;
-                row = tail >= 0 ? FullRowsPerRank + tail :
-                    ((p.rank + int(mr) / FullTilesPerRank) % World) * LM +
-                    (int(mr) % FullTilesPerRank) * BM;
-            } else {
-                row = swizzle_m(int(mr), p.rank) * BM;
-            }
-            col = int(nr) * BN + ColumnOffset;
-            const bool own = row >= p.rank * LM && row + BM <= (p.rank + 1) * LM;
-            ml = typename Mainloop::Params{own ? static_cast<const Element *>(p.input) : gathered,
-                                           static_cast<const Element *>(p.weight),
-                                           own ? LM : M,
-                                           N,
-                                           K,
-                                           K,
-                                           BMajorN ? N : K};
-            if constexpr (FoldRankTails) {
-                if (is_rank_tail(row))
-                    ml = typename Mainloop::Params{gathered + row * K,
-                        static_cast<const Element *>(p.weight), World, N, K, LM * K, BMajorN ? N : K};
-            }
-            if constexpr (SmallFoldedTail) {
-                if (is_rank_tail(row))
-                    TailMainloop::issue_weight_prologue(smem, warp, tail_params(ml), col);
-                else
-                    issue_tile_weights(smem, warp, ml, col, row);
-            } else {
-                issue_tile_weights(smem, warp, ml, col, row);
-            }
-            if constexpr (WaitData) {
-                if constexpr (FoldRankTails) {
-                    if (warp == 0) {
-                        if (is_rank_tail(row)) {
-                            for (int source = 0; source < World; ++source)
-                                if (source != p.rank)
-                                    ag_wait<100>(flags + (source * capacity + row / ChunkRows) * 32, ready_epoch);
-                        } else if (!own) {
-                            const int source = row / LM, local = row % LM;
-                            for (int chunk = local / ChunkRows; chunk <= (local + BM - 1) / ChunkRows; ++chunk)
-                                ag_wait<100>(flags + (source * capacity + chunk) * 32, ready_epoch);
-                        }
-                    }
-                } else if (!own && warp == 0) {
-                    const int last = min(row + BM, M);
-                    for (int source = row / LM; source <= (last - 1) / LM; ++source) {
-                        if (source == p.rank)
-                            continue;
-                        const int begin = max(row - source * LM, 0) / ChunkRows;
-                        const int end = (min(last - source * LM, LM) - 1) / ChunkRows;
-                        for (int chunk = begin; chunk <= end; ++chunk)
-                            ag_wait<100>(flags + (source * capacity + chunk) * 32, ready_epoch);
-                    }
-                }
-            }
-            // Only warp0 issues AIU loads. Other warps join its native first
-            // mainloop barrier before reading SMEM; no extra barrier is needed.
-            const int input_row = is_rank_tail(row) ? 0 : own ? row - p.rank * LM : row;
-            if constexpr (SmallFoldedTail) {
-                if (is_rank_tail(row))
-                    TailMainloop::issue_prologue_stage0(smem, warp, tail_params(ml), 0, col);
-                else
-                    issue_tile_stage0(smem, warp, ml, input_row, col, row);
-            } else {
-                issue_tile_stage0(smem, warp, ml, input_row, col, row);
-            }
-        };
-        int tile = first >= 0 ? first : int(blockIdx.x), row = 0, col = 0;
-        const int grid_stride = stride > 0 ? stride : int(gridDim.x);
-        typename Mainloop::Params ml{};
-        if (tile < MT * NT)
-            prepare_tile(tile, row, col, ml);
-        while (tile < MT * NT) {
-            if constexpr (SmallFoldedTail) {
-                if (is_rank_tail(row)) {
-                    const int tm = warp / TailNative::kWarpsN;
-                    const int tn = warp % TailNative::kWarpsN;
-                    float tail_acc[TailNative::kMmasPerWarpM][TailNative::kMmasPerWarpN][8] = {};
-                    TailMainloop::run(tail_params(ml), smem, warp, tm, tn, 0, 0, col, tail_acc);
-                    TailNative::WarpKReduce::run(tail_acc, reinterpret_cast<float*>(smem), warp, 0, lane);
-                    TailNative::Epilogue::store(0, col, tm, tn, lane,
-                        static_cast<Element*>(p.output) + row * N, LM * N, World, N, tail_acc);
-                    __syncthreads();
-                    tile += grid_stride;
-                    if (tile < MT * NT)
-                        prepare_tile(tile, row, col, ml);
-                    continue;
-                }
-            }
-            if constexpr (LastTile.enabled) {
-                if (row == LastRow) {
-                    const int tail_row = warp_mn / LastNative::kWarpsN;
-                    const int tail_col = warp_mn % LastNative::kWarpsN;
-                    float tail_acc[LastNative::kMmasPerWarpM][LastNative::kMmasPerWarpN][8] = {};
-                    LastMainloop::run(last_params(ml), smem, warp, tail_row, tail_col, warp_k, row, col, tail_acc);
-                    LastNative::WarpKReduce::run(tail_acc, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
-                    const int next = tile + grid_stride;
-                    int next_row = 0, next_col = 0;
-                    typename Mainloop::Params next_ml{};
-                    if (next < MT * NT) prepare_tile(next, next_row, next_col, next_ml);
-                    if constexpr (VectorStore) {
-                        LastNative::Epilogue::template store_vector<true, ScheduleN % BN != 0>(
-                            row + tail_row * 16, col + tail_col * LastTile.warp_n, lane,
-                            static_cast<Element*>(p.output), N, tail_acc, M, N);
-                    } else if (warp_k == 0) {
-                        LastNative::Epilogue::store(row, col, tail_row, tail_col, lane,
-                            static_cast<Element*>(p.output), N, M, N, tail_acc);
-                    }
-                    tile = next;
-                    row = next_row;
-                    col = next_col;
-                    ml = next_ml;
-                    continue;
-                }
-            }
-            const bool own = row >= p.rank * LM && row + BM <= (p.rank + 1) * LM;
-            float acc[Native::kMmasPerWarpM][Native::kMmasPerWarpN][8] = {};
-            const int input_row = is_rank_tail(row) ? 0 : own ? row - p.rank * LM : row;
-            Mainloop::run(ml, smem, warp, warp_row, warp_col, warp_k, input_row, col, acc);
-            Native::WarpKReduce::run(acc, reinterpret_cast<float *>(smem), warp_mn, warp_k, lane);
-            const int next = tile + grid_stride;
-            int next_row = 0, next_col = 0;
-            typename Mainloop::Params next_ml{};
-            // The completed mainloop has released input SMEM. Its next AIU
-            // stage0 can overlap the current register-only output epilogue.
-            if (next < MT * NT)
-                prepare_tile(next, next_row, next_col, next_ml);
-            if constexpr (VectorStore) {
-                static_assert(WaitData && Rows == AgGemmRows::All && WK == BK && N % 8 == 0);
-                if constexpr (FoldRankTails) {
-                    if (is_rank_tail(row)) {
-                        Native::Epilogue::store(0, col, warp_row, warp_col, lane,
-                            static_cast<Element*>(p.output) + row * N, LM * N, World, N, acc);
-                    } else {
-                        Native::Epilogue::template store_vector<false, ScheduleN % BN != 0>(
-                            row + warp_row * WM, col + warp_col * WN, lane,
-                            static_cast<Element*>(p.output), N, acc, M, N);
-                    }
-                } else {
-                    Native::Epilogue::template store_vector<M % BM != 0, ScheduleN % BN != 0>(
-                        row + warp_row * WM, col + warp_col * WN, lane,
-                        static_cast<Element*>(p.output), N, acc, M, N);
-                }
-            } else if (warp_k == 0) {
-                if constexpr (FoldRankTails) {
-                    if (is_rank_tail(row))
-                        Native::Epilogue::store(0, col, warp_row, warp_col, lane,
-                            static_cast<Element*>(p.output) + row * N, LM * N, World, N, acc);
-                    else
-                        Native::Epilogue::store(row, col, warp_row, warp_col, lane,
-                            static_cast<Element*>(p.output), N, M, N, acc);
-                } else {
-                    Native::Epilogue::store(row, col, warp_row, warp_col, lane, static_cast<Element*>(p.output), N, M, N, acc);
-                }
-            }
-            tile = next;
-            row = next_row;
-            col = next_col;
-            ml = next_ml;
-        }
-        if constexpr (InlineRetire) {
-            // All AIU reads have drained through the native mainloop. Join the
-            // block before releasing this CTA's reader grant to every writer.
-            __syncthreads();
-            __threadfence_system();
-            if (threadIdx.x < World) {
-                auto done = reinterpret_cast<int *>(flag_peers[threadIdx.x]) +
-                    (World * capacity + 1 + p.rank *
-                        int(reinterpret_cast<const unsigned long long *>(p.state[2])[1] >> 32)) * 32 + blockIdx.x;
-                asm volatile("ppu.st.release.sys.u32 [%0],%1;" ::"l"(done), "r"(epoch) : "memory");
-            }
-            __threadfence_system();
+    static __device__ __forceinline__ void wait(const int* flags, int capacity, int ready_epoch, int row, int rank) {
+        const int last = min(row + BM, M);
+        for (int source = row / LM; source <= (last - 1) / LM; ++source) {
+            if (source == rank)
+                continue;
+            const int begin = max(row - source * LM, 0) / ChunkRows;
+            const int end = (min(last - source * LM, LM) - 1) / ChunkRows;
+            for (int chunk = begin; chunk <= end; ++chunk)
+                ag_wait<100>(flags + (source * capacity + chunk) * 32, ready_epoch);
         }
     }
 };
 
-// The CE consumer follows one readiness-aware native GEMM schedule. All
-// geometry and publication decisions are made by the host resource planner.
-template <bool BMajorN, int M, int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages, int World, int ChunkRows,
-          bool WaitData, bool LocalFirst = false, bool DeferredRetire = false, bool VectorStore = false, int Sms = 1>
-struct AgGemm {
-    // Prefetch B while a complete M tile or narrow rank window waits on CE.
-    static constexpr int WeightStages = WaitData && DeferredRetire && M <= BM && K / BK >= Stages
-        ? (Stages > 2 ? 2 : 1) : WaitData && DeferredRetire && N <= 2 * BN &&
-        (M / World) / BM >= Stages && K / BK >= 4 * Stages
-        ? (Stages < 2 ? Stages : 2) : 0;
-    using Ordinary = Bf16AGGemm<BMajorN, M, N, K, BM, BN, BK, WM, WN, WK, Stages, World, ChunkRows, WaitData,
-        N, 0, mainloop::Bf16GemmCommBlockSync, false, AgGemmRows::All, WeightStages, LocalFirst, DeferredRetire, VectorStore>;
-    using Params = typename Ordinary::Params;
-    static constexpr int MaxThreadsPerBlock = Ordinary::MaxThreadsPerBlock;
-    static constexpr int LM = M / World;
-    static constexpr Bf16AgWaveLayout Layout{M, N, K, World, Sms, BM, BN, BK, WM, WN, WK, Stages, VectorStore};
-    static constexpr int PrefixBN = Layout.prefix_bn, PrefixN = Layout.prefix_n;
-    static constexpr int TailBN = Layout.tail_bn, PairBN = Layout.pair_bn, SiblingBN = Layout.sibling_bn;
-    // A local CU wave covers every column while independent CEs progress.
-    // The remaining CUs consume complete remote rank pairs and the sibling.
-    static constexpr bool RankWave = WaitData && DeferredRetire && Layout.enabled;
+struct TwoStageAgSchedule {
+    // Within a group visit the same chunk of each owner before advancing M.
+    template <int Owners, int Tiles, int Window>
+    static __device__ __forceinline__ int window(int v, int first, AgTwoStageOrder order) {
+        const int base = v / (Owners * Window) * Window;
+        const int width = min(Window, Tiles - base);
+        const int offset = v - base * Owners;
+        return order[first + offset / width] * Tiles + base + offset % width;
+    }
 
-    __device__ void operator()(const Params& p, char* smem) {
-        if constexpr (!RankWave) {
-            Ordinary{}(p, smem);
-        } else if constexpr (Layout.split_owner) {
-            using Local = Bf16AGGemm<BMajorN, M, N, K, BM, Layout.owner_bn, BK, WM, Layout.owner_bn / 4,
-                WK, Stages, World, ChunkRows, false, N, 0, mainloop::Bf16GemmCommBlockSync,
-                false, AgGemmRows::Local>;
-            using Remote = Bf16AGGemm<BMajorN, M, N, K, BM, BN, BK, WM, WN, WK, Stages, World, ChunkRows,
-                true, N, 0, mainloop::Bf16GemmCommBlockSync, false, AgGemmRows::Remote,
-                0, false, DeferredRetire>;
-            static_assert(Local::MaxThreadsPerBlock == MaxThreadsPerBlock);
-            // A mostly full local wave pipelines directly into its remote
-            // tasks. A small local wave lets every CU start remote work.
-            constexpr bool OffsetRemote = 2 * Local::NT >= Sms;
-            if constexpr (OffsetRemote) {
-                constexpr int Tasks = Local::NT + Remote::MT * Remote::NT;
-                int tile = int(blockIdx.x);
-                if (tile < Local::NT) {
-                    Local{}(p, smem, tile, Tasks);
-                    __syncthreads();
-                    tile += int(gridDim.x);
+    template <int LM, int BM, int ChunkRows>
+    static __device__ __forceinline__ int row(int tile, uint32_t ranks) {
+        static_assert(LM % BM == 0 && ChunkRows % BM == 0);
+        constexpr int T = LM / BM, U = ChunkRows / BM, G = AgTwoStageOrder::Group;
+        const AgTwoStageOrder order{ranks};
+        if (tile < T) return order[0] * LM + tile * BM;
+        tile -= T;
+        if (tile < G * T) return window<G, T, U>(tile, 1, order) * BM;
+        return window<G - 1, T, U>(tile - G * T, G + 1, order) * BM;
+    }
+
+    template <class Kernel, int K>
+    static __device__ void push(const AgGemmParams& p, const int64_t* peers, const int64_t* flag_peers,
+                               int64_t phase, int worker, uint32_t epoch) {
+        constexpr int G = AgTwoStageOrder::Group;
+        const AgTwoStageOrder order{p.rank_order};
+        const int capacity = int(p.state[4]);
+        auto flag = [&](int dst, int owner) {
+            return reinterpret_cast<int*>(flag_peers[dst]) + owner * capacity * 32 + worker;
+        };
+        auto send = [&](auto count, auto local, const uint16_t* src, int owner, auto peer) {
+            Kernel::template fanout<decltype(count)::value, decltype(local)::value>(
+                src, owner, peers, phase, worker, peer);
+            Kernel::drain_writes();
+            __syncthreads();
+            if (threadIdx.x < count)
+                Kernel::publish(flag(peer(threadIdx.x), owner), epoch);
+            Kernel::drain_flags();
+            __syncthreads();
+        };
+
+        // Publish all first hops, including self, before waiting on any peer.
+        send(cute::Int<G + 1>{}, cute::true_type{}, static_cast<const uint16_t*>(p.input),
+             p.rank, [&](int i) { return order[i]; });
+
+        // The same worker owns the same packets on every rank. An empty
+        // worker still publishes, since readers acquire every producer word.
+        auto relay = [&](int first, auto count) {
+            const int owner = order.relay_source(first);
+            if (threadIdx.x == 0) {
+                uint32_t observed;
+                do {
+                    asm volatile("ppu.ld.acquire.sys.u32 %0,[%1];" : "=r"(observed)
+                                 : "l"(flag(p.rank, owner)) : "memory");
+                    if (ag_epoch_before(observed, epoch))
+                        asm volatile("ppu.nanosleep.u32 %0;" :: "r"(100));
+                } while (ag_epoch_before(observed, epoch));
+            }
+            __syncthreads();
+            auto src = reinterpret_cast<const uint16_t*>(peers[p.rank]) + phase + int64_t(owner) * Kernel::LM * K;
+            send(count, cute::false_type{}, src, owner, [&](int i) { return order.relay_target(first + i); });
+        };
+        relay(0, cute::Int<G - 2>{});
+        relay(G - 2, cute::Int<1>{});
+    }
+};
+
+// The symmetric input packs the live rows. A tile crossing an owner boundary
+// needs every touched chunk. Keep the dense kernel's global M-tail predicates.
+template <int M, int World, int BM, int BN, int ChunkRows, bool TwoStage, bool WaitOnFetch = false>
+struct Bf16AgScheduler : DenseGemmScheduler<BM, BN> {
+    using Base = DenseGemmScheduler<BM, BN>;
+    using TileRows = Bf16AgTileRows<M, World, BM, ChunkRows>;
+    static constexpr int LM = M / World;
+    int rank;
+    uint32_t order;
+    const int* flags;
+    int capacity;
+
+    __device__ Bf16AgScheduler(const DenseGemmTileSchedulerParams& params, const AgGemmParams& p)
+        : Base(params), rank(p.rank), order(p.rank_order) {
+        if constexpr (WaitOnFetch) {
+            auto peers = reinterpret_cast<const int64_t*>(p.state[1]);
+            flags = reinterpret_cast<const int*>(peers[rank]);
+            capacity = int(p.state[4]);
+        }
+    }
+
+    static __device__ __forceinline__ void wait_tile(const int* flags, int capacity, int row, int rank) {
+        if constexpr (LM % BM == 0 && ChunkRows % BM == 0) {
+            if (row / LM != rank)
+                ag_wait<100>(flags + (row / LM * capacity + row % LM / ChunkRows) * 32, 1);
+        } else if constexpr (ChunkRows == BM) {
+            // Intersect [row, row + BM) with each live shard. A shard can
+            // contribute at most two adjacent chunks. Keep the polls unrolled.
+            const int last = min(row + BM, M) - 1;
+            #pragma unroll
+            for (int i = 0; i <= (BM + LM - 1) / LM && i < World; ++i) {
+                const int src = row / LM + i;
+                if (src != rank && src <= last / LM) {
+                    const int first_chunk = max(row - src * LM, 0) / BM;
+                    const int last_chunk = min(last - src * LM, LM - 1) / BM;
+                    const int* ready = flags + (src * capacity + first_chunk) * 32;
+                    ag_wait<100>(ready, 1);
+                    if (last_chunk != first_chunk) ag_wait<100>(ready + 32, 1);
                 }
-                Remote{}(p, smem, tile - Local::NT);
-            } else {
-                Local{}(p, smem);
-                __syncthreads();
-                Remote{}(p, smem);
             }
         } else {
-            using Prefix = Bf16AGGemm<BMajorN, M, N, K, LM, PrefixBN, BK,
-                PrefixBN == 32 ? LM / 8 : LM / 4, PrefixBN == 32 ? 16 : PrefixBN / 4,
-                WK, Stages, World, ChunkRows, false, PrefixN, 0, mainloop::Bf16GemmCommBlockSync,
-                false, AgGemmRows::Local>;
-            using Tail = Bf16AGGemm<BMajorN, M, N, K, LM, TailBN, BK,
-                TailBN == 32 ? LM / 8 : LM / 4, TailBN == 32 ? 16 : TailBN / 4,
-                WK, Stages, World, ChunkRows, false, N - PrefixN, PrefixN,
-                mainloop::Bf16GemmCommBlockSync, false, AgGemmRows::Local>;
-            using Pair = Bf16AGGemm<BMajorN, M, N, K, BM, PairBN, BK, WM, PairBN / 4, WK,
-                Stages, World, ChunkRows, true, N, 0, mainloop::Bf16GemmCommBlockSync,
-                false, AgGemmRows::RemotePairs, 0, false, DeferredRetire>;
-            using Sibling = Bf16AGGemm<BMajorN, M, N, K, LM, SiblingBN, BK, LM / 4, SiblingBN / 4,
-                WK, Stages, World, ChunkRows, true, N, 0, mainloop::Bf16GemmCommBlockSync,
-                false, AgGemmRows::Sibling, 0, false, DeferredRetire>;
-            static_assert(Prefix::MaxThreadsPerBlock == MaxThreadsPerBlock &&
-                Tail::MaxThreadsPerBlock == MaxThreadsPerBlock && Pair::MaxThreadsPerBlock == MaxThreadsPerBlock &&
-                Sibling::MaxThreadsPerBlock == MaxThreadsPerBlock);
-            constexpr int LocalTiles = Prefix::NT + Tail::NT;
-            constexpr int Tasks = LocalTiles + Pair::MT * Pair::NT + Sibling::NT;
-            for (int tile = int(blockIdx.x); tile < Tasks; tile += int(gridDim.x)) {
-                if (tile < Prefix::NT) Prefix{}(p, smem, tile, Tasks);
-                else if (tile < LocalTiles) Tail{}(p, smem, tile - Prefix::NT, Tasks);
-                else if (tile < LocalTiles + Pair::MT * Pair::NT) Pair{}(p, smem, tile - LocalTiles, Tasks);
-                else Sibling{}(p, smem, tile - LocalTiles - Pair::MT * Pair::NT, Tasks);
-                __syncthreads();
+            TileRows::wait(flags, capacity, 1, row, rank);
+        }
+    }
+
+    // Keep the largest common run of complete tiles inside each owner's
+    // live shard. There may be fewer than floor(LM / BM) when the shard
+    // starts between two grid rows. No padding is added to A or D.
+    static constexpr int whole_tiles() {
+        int count = LM / BM;
+        for (int src = 0; src < World; ++src) {
+            const int first = (src * LM + BM - 1) / BM;
+            const int size = (src + 1) * LM / BM - first;
+            if (size < count) count = size;
+        }
+        return count > 0 ? count : 0;
+    }
+
+    __device__ __forceinline__ void tile_at(uint32_t rows, int idx, uint32_t& mb, uint32_t& nb) {
+        constexpr int T = whole_tiles();
+        if constexpr (T == 0) {
+            Base::get_swizzled_block_idx(rows, idx, mb, nb);
+        } else {
+            const int local_work = T * this->num_n_blocks;
+            if constexpr (LM % BM != 0) {
+                if (idx >= World * local_work) {
+                    // Enumerate the complement in global row order, skipping
+                    // each run already assigned above. The last M tail stays last.
+                    Base::get_swizzled_block_idx(rows - World * T, idx - World * local_work, mb, nb);
+                    #pragma unroll
+                    for (int src = 0; src < World; ++src)
+                        if (mb >= (src * LM + BM - 1) / BM) mb += T;
+                    return;
+                }
+            }
+            if (idx < local_work) {
+                Base::get_swizzled_block_idx(T, idx, mb, nb);
+                mb += rank * T;
+            } else {
+                Base::get_swizzled_block_idx((World - 1) * T, idx - local_work, mb, nb);
+                mb += T;
+                if constexpr (TwoStage)
+                    mb = TwoStageAgSchedule::row<T * BM, BM, ChunkRows>(mb, order) / BM;
+                else
+                    mb = Bf16AgTileRows<T * BM * World, World, BM, ChunkRows>::swizzle_m(mb, rank);
+            }
+            if constexpr (LM % BM != 0)
+                mb = ((mb / T) * LM + BM - 1) / BM + mb % T;
+        }
+    }
+
+    __device__ __forceinline__ void get_swizzled_block_idx(
+            uint32_t rows, int idx, uint32_t& mb, uint32_t& nb) {
+        tile_at(rows, idx, mb, nb);
+        // CuteFree may issue the prologue immediately after fetch. Buffered
+        // waits in load_a instead, just before the next tile's first AIU load.
+        if constexpr (WaitOnFetch) {
+            if constexpr (LM % BM == 0 && ChunkRows == BM) {
+                constexpr int tiles = LM / BM;
+                const uint32_t src = mb / tiles;
+                if (threadIdx.x < 32 && src != rank)
+                    ag_wait<100>(flags + (src * capacity + mb % tiles) * 32, 1);
+            } else if (threadIdx.x < 32) {
+                wait_tile(flags, capacity, mb * BM, rank);
             }
         }
+    }
+
+    __device__ __forceinline__ bool fetch_next_work(uint32_t& mb, uint32_t& nb) {
+        const int idx = this->current_iter++ * gridDim.x + blockIdx.x;
+        if (idx >= this->num_blocks) return false;
+        get_swizzled_block_idx(this->num_aligned_m_blocks, idx, mb, nb);
+        return true;
+    }
+};
+
+template <int M, int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages,
+          int World, int ChunkRows, bool TwoStage, bool Interleave, bool Overlap, int BCache, bool NonPersistent, bool BMajorN>
+struct DenseBf16AgGemm {
+    using Element = cutlass::bfloat16_t;
+    using Tag = cutlass::platform::integral_constant<GemmType, GemmType::Normal>;
+    using Kernel = BF16GemmCuteFreeKernel<BM, BN, BK, WM, WN, WK, Stages, true, Overlap,
+                                         N % BN == 0, true, Tag, Element, BCache, NonPersistent,
+                                         false, false, false, BMajorN, Interleave ? World : 1>;
+    using Scheduler = Bf16AgScheduler<M, World, BM, BN, ChunkRows, TwoStage, true>;
+    static constexpr int MaxThreadsPerBlock = Kernel::MaxThreadsPerBlock;
+    static constexpr int MinBlocksPerMultiprocessor = Kernel::MinBlocksPerMultiprocessor;
+
+    __device__ void operator()(const AgGemmParams& p, char* smem) {
+        auto peers = reinterpret_cast<const int64_t*>(p.state[0]);
+        typename Kernel::Params params{reinterpret_cast<const Element*>(peers[p.rank]),
+                                       static_cast<const Element*>(p.weight), static_cast<Element*>(p.output),
+                                       M, N, K, K, BMajorN ? N : K, N, {M, N, K, nullptr}};
+        Scheduler scheduler(params.scheduler, p);
+        Kernel::run(params, smem, nullptr, scheduler);
+    }
+};
+
+template <int M, int N_, int K_, int Stages, int World, int ChunkRows, bool TwoStage, bool Interleave = false>
+struct BufferedBf16AgGemm {
+    static constexpr int N = N_, K = K_;
+    using Element = cutlass::bfloat16_t;
+    static constexpr int LM = M / World;
+    static constexpr int BM = BufferedBf16Kernel<N, K, Stages>::Base::G2SAtomA::kCubeH;
+    static constexpr int BN = BufferedBf16Kernel<N, K, Stages>::Base::G2SAtomB::kCubeH;
+
+    using Scheduler = Bf16AgScheduler<M, World, BM, BN, ChunkRows, TwoStage>;
+
+    struct Input {
+        const Element *local, *gathered, *ptr_B;
+        const int* flags;
+        int rank, capacity;
+        static constexpr int N = N_, K = K_, ldb = K_;
+
+        template <class G2S, bool Prefix>
+        __device__ __forceinline__ void load_a(Element* dst, int row, int k) const {
+            // The first AIU load may be in the preceding tile's K loop.
+            const bool own = LM % BM == 0 && row / LM == rank;
+            if constexpr (Prefix) {
+                if (k == 0) Scheduler::wait_tile(flags, capacity, row, rank);
+            }
+            // The local slice is already in gathered for cross-owner tiles.
+            G2S::load(dst, own ? local : gathered, own ? LM : M, K, own ? row % LM : row, k);
+        }
+    };
+
+    template <int WarpM, bool DoubleBuffered>
+    using Store = BufferedBf16Store<WarpM, DoubleBuffered, Interleave ? World : 1,
+                                    Interleave && LM % WarpM == 0>;
+    using Kernel = BufferedBf16Kernel<N, K, Stages, Store, Input>;
+    static constexpr int MaxThreadsPerBlock = Kernel::MaxThreadsPerBlock;
+    static constexpr int MinBlocksPerMultiprocessor = Kernel::MinBlocksPerMultiprocessor;
+
+    __device__ void operator()(const AgGemmParams& p, char* smem) {
+        auto peers = reinterpret_cast<const int64_t*>(p.state[0]);
+        auto flag_peers = reinterpret_cast<const int64_t*>(p.state[1]);
+        auto gathered = reinterpret_cast<const Element*>(peers[p.rank]);
+        auto weight = static_cast<const Element*>(p.weight);
+        typename Kernel::Params params{gathered, weight, static_cast<Element*>(p.output),
+                                       M, N, K, K, K, N, {M, N, K, nullptr}};
+        Scheduler scheduler(params.scheduler, p);
+        Input input{static_cast<const Element*>(p.input), gathered, weight,
+                    reinterpret_cast<const int*>(flag_peers[p.rank]), p.rank, int(p.state[4])};
+        Kernel::run(params, smem, nullptr, scheduler, input);
     }
 };
 
 template <int RankColumns, int BM, int BN, int BK, int Stages> struct RankMajorBf16Gemm {
     static_assert(RankColumns % BN == 0 && BN % 64 == 0);
     using Element = cutlass::bfloat16_t;
-    using Tag = std::integral_constant<GemmType, GemmType::Normal>;
+    using Tag = cutlass::platform::integral_constant<GemmType, GemmType::Normal>;
     using Base = BF16GemmCuteFreeKernel<BM, BN, BK, BM / 4, BN / 4, BK, Stages,
                                       true, true, true, true, Tag, Element>;
 
@@ -1713,7 +1555,7 @@ struct ResidentTinyBf16Math {
 
 template <bool BMajorN, int M, int N, int K, int World, int BM, int BN, int WM, int WN, int Stages, int CopyCtas, int WeightStages,
           int CuBudget, int BlockK = 64, bool VectorStore = false, int PersistentGrid = 0,
-          int WK = resident_bf16_warp_k((BM / WM) * (BN / WN), BlockK, WM, WN)>
+          int WK = resident_bf16_warp_k((BM / WM) * (BN / WN), BlockK, WM, WN), bool TwoStage = false>
 struct ResidentSerialAgGemm {
     using Params = AgGemmParams;
     using E = cutlass::bfloat16_t;
@@ -1725,16 +1567,19 @@ struct ResidentSerialAgGemm {
     static constexpr int Grid = PersistentGrid > 0 ? PersistentGrid : RowTiles * ColumnTiles * Parts;
     static_assert(PersistentGrid == 0 || !Tiny);
     using TinyMath = ResidentTinyBf16Math<M, N, K>;
-    using Math = Bf16AGGemm<BMajorN, M, N, K, BM, Tiny ? 16 : BN, Tiny ? 64 : BlockK, WM, WN,
-                            Tiny ? 64 : WK, Stages, World, LM, false,
-                            N, 0, mainloop::Bf16GemmCommBlockSync, false, AgGemmRows::All, WeightStages>;
-    using Native = typename Math::Native;
-    using Mainloop = typename Math::Mainloop;
+    using Tag = cutlass::platform::integral_constant<GemmType, GemmType::Normal>;
+    using Native = AllGatherMath<BF16GemmCuteFreeKernel<BM, Tiny ? 16 : BN, Tiny ? 64 : BlockK, WM, WN,
+        Tiny ? 64 : WK, Stages, true, true, N % (Tiny ? 16 : BN) == 0, true, Tag, E, (M <= BM ? 3 : 1),
+        false, false, false, false, BMajorN>>;
+    using Mainloop = mainloop::Bf16GemmCommMainloop<E, typename Native::G2SAtomA, typename Native::G2SAtomB,
+        typename Native::S2RAtomA, typename Native::S2RAtomB, typename Native::MmaAtom,
+        BM, Tiny ? 16 : BN, Tiny ? 64 : BlockK, WM, WN, Tiny ? 64 : WK, Stages, true, true,
+        mainloop::Bf16GemmCommBlockSync, false, WeightStages>;
     static constexpr int Threads = Tiny ? 32 * kTinyBf16Warps : Native::MaxThreadsPerBlock;
     // One resident wave aggregates producer completion. A persistent grid
     // publishes directly so its math waves do not contend on that counter.
     // Tiny split-K reserves the counter line for output completions.
-    static constexpr bool IndividualFlags = Tiny || PersistentGrid > 0;
+    static constexpr bool IndividualFlags = Tiny || PersistentGrid > 0 || TwoStage;
     static constexpr bool CooperativeReady = !Tiny && (Native::kWarpsK > 1 || RowTiles == 1);
 
     static_assert(Grid + (Tiny ? CopyCtas : 0) <= 2 * CuBudget &&
@@ -1794,20 +1639,21 @@ struct ResidentSerialAgGemm {
         }
     }
 
-    static __device__ void fanout(const Params &p, const int64_t *peers, int64_t phase, int worker) {
+    template <int Destinations, bool IncludeSelf, typename Peer>
+    static __device__ void fanout(const uint16_t* source, int owner, const int64_t *peers,
+                                  int64_t phase, int worker, Peer peer_at) {
         const int lane = threadIdx.x % 32;
         constexpr int Packs = LM * K * sizeof(E) / 512, WarpsPerCta = Threads / 32;
         const int first_pack = worker * WarpsPerCta + threadIdx.x / 32;
-        const auto source = static_cast<const uint16_t *>(p.input);
         for (int pack = first_pack; pack < Packs; pack += CopyCtas * WarpsPerCta) {
             if ((reinterpret_cast<uintptr_t>(source) & 511u) == 0) {
                 const uint4 data = __ppu_global_load_bulk_volatile_b32x4(source + pack * 256);
 #pragma unroll
-                for (int step = 0; step < World; ++step) {
-                    const int peer = (p.rank + step) % World;
+                for (int step = 0; step < Destinations; ++step) {
+                    const int peer = peer_at(step);
                     auto target = reinterpret_cast<uint32_t *>(peers[peer]) +
-                        (phase + int64_t(p.rank) * LM * K) / 2 + pack * 128;
-                    if (step == 0)
+                        (phase + int64_t(owner) * LM * K) / 2 + pack * 128;
+                    if (IncludeSelf && step == 0)
                         __ppu_global_store_bulk_volatile_b32x4(target, data);
                     else
                         __ppu_remote_store_bulk_volatile_b32x4(target, data);
@@ -1820,11 +1666,11 @@ struct ResidentSerialAgGemm {
                     const uint32_t bits = uint32_t(source[2 * (offset + lane)]) |
                         (uint32_t(source[2 * (offset + lane) + 1]) << 16);
 #pragma unroll
-                    for (int step = 0; step < World; ++step) {
-                        const int peer = (p.rank + step) % World;
+                    for (int step = 0; step < Destinations; ++step) {
+                        const int peer = peer_at(step);
                         auto target = reinterpret_cast<uint32_t *>(peers[peer]) +
-                            (phase + int64_t(p.rank) * LM * K) / 2 + offset;
-                        if (step == 0)
+                            (phase + int64_t(owner) * LM * K) / 2 + offset;
+                        if (IncludeSelf && step == 0)
                             target[lane] = bits;
                         else
                             __ppu_remote_store_bulk_b32(target, bits);
@@ -1856,7 +1702,13 @@ struct ResidentSerialAgGemm {
         const auto gathered = reinterpret_cast<const E *>(peers[p.rank]) + phase;
         const typename Mainloop::Params ml{gathered, static_cast<const E *>(p.weight), M, N, K, K, BMajorN ? N : K};
         const int index = int(blockIdx.x);
-        const int row = RowTiles == 1 ? 0 : (index / ColumnTiles) * BM;
+        const auto tile_row_at = [&](int tile) {
+            if constexpr (TwoStage && LM % BM == 0)
+                return TwoStageAgSchedule::row<LM, BM, BM>(tile / ColumnTiles, p.rank_order);
+            else
+                return RowTiles == 1 ? 0 : (tile / ColumnTiles) * BM;
+        };
+        const int row = tile_row_at(index);
         const int col = (RowTiles == 1 && Parts == 1 ? index : index % ColumnTiles) * BN;
         const int part = Parts == 1 ? 0 : int(blockIdx.x) / ColumnTiles;
         const int warp = __shfl_sync(0xffffffffu, tid / 32, 0);
@@ -1880,29 +1732,34 @@ struct ResidentSerialAgGemm {
             if (iteration > 2 && tid < 32)
                 wait_flags(flags + done_offset, 32, p.rank, epoch - 2);
             __syncthreads();
-            fanout(p, peers, phase, worker);
-            drain_writes();
-            __syncthreads();
-            if (tid < 32) {
-                if constexpr (IndividualFlags) {
-                    // Each producer releases its own word after all its writes
-                    // drain. Consumers acquire every word for the current epoch.
-                    if (lane < World)
-                        publish(reinterpret_cast<int *>(flag_peers[lane]) + p.rank * capacity * 32 + worker, epoch);
-                    __syncwarp();
-                    drain_flags();
-                } else {
-                    int last = 0;
-                    if (lane == 0) {
-                        auto count = reinterpret_cast<unsigned long long *>(flags + count_offset);
-                        last = atomicAdd(count, 1ULL) + 1ULL == iteration * CopyCtas;
-                    }
-                    last = __shfl_sync(0xffffffffu, last, 0);
-                    if (last) {
+            if constexpr (TwoStage) {
+                TwoStageAgSchedule::push<ResidentSerialAgGemm, K>(p, peers, flag_peers, phase, worker, epoch);
+            } else {
+                fanout<World, true>(static_cast<const uint16_t*>(p.input), p.rank, peers, phase, worker,
+                                    [&](int step) { return (p.rank + step) % World; });
+                drain_writes();
+                __syncthreads();
+                if (tid < 32) {
+                    if constexpr (IndividualFlags) {
+                        // Each producer releases its own word after all its writes
+                        // drain. Consumers acquire every word for the current epoch.
                         if (lane < World)
-                            publish(reinterpret_cast<int *>(flag_peers[lane]) + p.rank * capacity * 32, epoch);
+                            publish(reinterpret_cast<int *>(flag_peers[lane]) + p.rank * capacity * 32 + worker, epoch);
                         __syncwarp();
                         drain_flags();
+                    } else {
+                        int last = 0;
+                        if (lane == 0) {
+                            auto count = reinterpret_cast<unsigned long long *>(flags + count_offset);
+                            last = atomicAdd(count, 1ULL) + 1ULL == iteration * CopyCtas;
+                        }
+                        last = __shfl_sync(0xffffffffu, last, 0);
+                        if (last) {
+                            if (lane < World)
+                                publish(reinterpret_cast<int *>(flag_peers[lane]) + p.rank * capacity * 32, epoch);
+                            __syncwarp();
+                            drain_flags();
+                        }
                     }
                 }
             }
@@ -1951,7 +1808,7 @@ struct ResidentSerialAgGemm {
                 run_tile(row, col);
             } else {
                 for (int tile = index; tile < RowTiles * ColumnTiles; tile += Grid) {
-                    const int next_row = (tile / ColumnTiles) * BM;
+                    const int next_row = tile_row_at(tile);
                     const int next_col = (tile % ColumnTiles) * BN;
                     if (tile != index) {
                         // Join all consumers before the next prologue reuses

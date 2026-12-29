@@ -7,7 +7,6 @@
 #include <cutlass/numeric_conversion.h>
 #include <cute/numeric/numeric_types.hpp>
 #include <cute/tensor.hpp>
-#include <hggc_stdint.h>
 #include <type_traits>
 #include <cute/arch/copy_ppu.hpp>
 #endif
@@ -72,6 +71,27 @@ struct Fp8GemmAGStageParams {
     const void *bf16;
     int m, k, world, rank, groups;
     int64_t row_stride, group_stride;
+};
+
+// Four-card cliques in matching order. Each rank sees its own clique first,
+// rotated to start with itself, then the other clique in the same rotation.
+struct AgTwoStageOrder {
+    static constexpr int Group = 4;
+    static constexpr int World = 2 * Group;
+    uint32_t ranks = 0;
+
+    __host__ __device__ int operator[](int slot) const {
+        return (ranks >> (4 * slot)) & 15u;
+    }
+
+    // Invert the receive pattern R1 via R0, R2 via L2, R3 via L3.
+    // This rank sends the paired shard to L1/L2 and L1's shard to R0.
+    __host__ __device__ int relay_source(int task) const {
+        return (*this)[task < Group - 2 ? Group : 1];
+    }
+    __host__ __device__ int relay_target(int task) const {
+        return (*this)[task < Group - 2 ? 1 + task : Group];
+    }
 };
 
 struct AgEpochParams {
@@ -1565,8 +1585,8 @@ struct InlineQuantContext : Context<AG, M, K, World, Rank, AG::Channelwise ? 1 :
 
 template <class AG, int Threads>
 using ContextFor =
-    std::conditional_t<AG::Quantize, InlineQuantContext<AG, AG::M, AG::K, AG::World, AG::Rank, Threads>,
-                       std::conditional_t<AG::CopyEngine, CeContext<AG, AG::M, AG::K, AG::World, AG::Rank, AG::Groups>,
+    cute::conditional_t<AG::Quantize, InlineQuantContext<AG, AG::M, AG::K, AG::World, AG::Rank, Threads>,
+                       cute::conditional_t<AG::CopyEngine, CeContext<AG, AG::M, AG::K, AG::World, AG::Rank, AG::Groups>,
                                           Context<AG, AG::M, AG::K, AG::World, AG::Rank, AG::Groups>>>;
 
 template <class Stage> __device__ __forceinline__ void stage_native(gemm_comm::Fp8GemmAGStageParams p) {

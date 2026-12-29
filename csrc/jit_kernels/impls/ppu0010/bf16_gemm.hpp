@@ -838,15 +838,10 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, wk, stages,
             deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk));
     } else {
-        int selected_warp_k = 0;
+        int warp_k = 0;
         bool from_runtime_lut = false;
-        auto best = deep_gemm_bf16_common::get_best_configs(
-            m, n, k, 1, num_sms, kGemmType, 256, &from_runtime_lut, &selected_warp_k, allow_wave);
+        auto best = get_dense_bf16_nt_config(m, n, k, num_sms, warp_k, use_memory_policies, from_runtime_lut, allow_wave);
         auto [ns, bm, bn, bk, wm, wn, nst, sc] = best;
-        int warp_k = selected_warp_k > 0 ? selected_warp_k : bk;
-        if (!from_runtime_lut && selected_warp_k > 0) {
-            use_memory_policies = memory_policies_enabled();
-        }
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, sc);
         if constexpr (CuteRuntime::kRowBias && std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
             if (!from_runtime_lut && ppu1v5)
@@ -888,40 +883,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                 return;
         }
 
-        // Step 1: compute blocks_per_cu purely from the SMEM budget so waves and
-        // overlap_on can be decided BEFORE any kernel is compiled -- no probe
-        // compile / occupancy query is needed.
-        // SMEM-based occupancy heuristic (PPU 890P / ppu1.5: 256 KB shared memory per CU)
-        // NOTE: the CuteFree path sets smem_cute_free = SMSIZE, so SMSIZE is equivalent.
-        constexpr int kSmemPerCU = 256 * 1024;
-        int blocks_per_cu = kSmemPerCU / SMSIZE;
-        if (blocks_per_cu < 1) blocks_per_cu = 1;
-        if (limited) {
-            // A grid with at most num_sms CTAs cannot occupy more than that
-            // many CUs, regardless of where the hardware schedules them.
-            blocks_per_cu = 1;
-            num_sms_new = std::min(num_sms_new, num_sms);
-        }
-
-        // Step 2: compute waves and decide overlap. Overlap-prologue gating
-        // (acblas parity): wave = ceil(tiles / (num_sms * blocks_per_cu)); enable
-        // next-tile prologue overlap only when wave > 3 AND k <= 2048, since the
-        // overlap carries overhead. K-sweep A/B (M=2048, N=4096..40960): benefit
-        // is +3.8% at K=1024 and +2.8% at K=2048, but drops to ~1% at K=4096 and
-        // to noise level (<=0.2%) at K>=8192 -- the larger mainloop amortizes
-        // the hidden prologue. acblas uses the same K<=2048 cutoff.
-        const int tiles_m = (m + block_m - 1) / block_m;
-        const int tiles_n = (n + block_n - 1) / block_n;
-        const int num_tiles = tiles_m * tiles_n;
-        const int blocks_per_wave = num_sms_new * blocks_per_cu;
-        const int waves = blocks_per_wave > 0 ? (num_tiles + blocks_per_wave - 1) / blocks_per_wave : 0;
-        bool overlap_on = (waves > 3) && (k <= 2048);
-        MemoryExecutionPolicy memory_policy;
-        if (use_memory_policies) {
-            const auto prop = device_runtime->get_prop();
-            memory_policy = get_memory_execution_policy(m, n, block_m, block_n,
-                num_sms_new, blocks_per_cu, num_sms, prop->multiProcessorCount);
-        }
+        auto [tiles_m, tiles_n, num_tiles, blocks_per_cu, blocks_per_wave, waves, overlap_on, memory_policy] =
+            dense_bf16_schedule(m, n, k, block_m, block_n, SMSIZE, num_sms_new, num_sms,
+                                device_runtime->get_prop()->multiProcessorCount, use_memory_policies);
 
         auto pipeline = bf16_bias::Pipeline::kDefault;
         if constexpr (CuteRuntime::kRowBias)
@@ -1674,48 +1638,47 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
         c ? d.copy_(*c) : d.zero_();
 }
 
+inline bool bf16_buffered_aligned(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
+    return (reinterpret_cast<uintptr_t>(a.data_ptr()) | reinterpret_cast<uintptr_t>(b.data_ptr()) |
+            reinterpret_cast<uintptr_t>(d.data_ptr())) % 16 == 0;
+}
+
 // Keep the retained strategy out of the legacy dispatcher's stack frame and
 // shortcut cache. The caller checks output dtype and handles C accumulation.
 template <bool RowBias = false, bool TN = false>
 [[gnu::noinline]] static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b,
         const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs,
-        const cutlass::bfloat16_t* row_bias = nullptr, int cp_size = 1) {
-    if (configs.has_value() ||
-        (reinterpret_cast<uintptr_t>(a.data_ptr()) | reinterpret_cast<uintptr_t>(b.data_ptr()) |
-         reinterpret_cast<uintptr_t>(d.data_ptr())) % 16 != 0 ||
-        !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
-        return false;
-    const auto prop = device_runtime->get_prop();
-    const int ring_stages = buffered_output_stages(m, n, k, get_num_tensor_sms_810e(),
-        prop->multiProcessorCount, std::string(prop->name) == "ZW-M890P", true, TN);
-    if (!ring_stages || (!TN && deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
-                                                           deep_gemm_lut::RuntimeLutKind::BF16))) return false;
+        const cutlass::bfloat16_t* row_bias = nullptr, std::optional<int> cp_size = std::nullopt) {
+    if (configs || !bf16_buffered_aligned(a, b, d)) return false;
+    const bool wide = !RowBias && !TN && !cp_size && wide_nt_pipeline(m, n, k);
+    const auto config = get_bf16_buffered_config(m, n, k, cp_size.has_value(), TN, wide);
+    if (!config) return false;
+    const auto& [sms, bm, bn, bk, wm, wn, stages, shared] = *config;
     using Runtime = BF16BufferedOutputRuntime<RowBias>;
     typename Runtime::Args args{};
-    args.wide = !RowBias && !TN && cp_size == 1 && wide_nt_pipeline(m, n, k);
-    const int stages = args.wide ? 4 : ring_stages;
-    args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
+    args.launch_info = {bm,bn,bk,wm,wn,bk,true,stages,"Normal","Default",
         "ppu0015_bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
     if constexpr (TN) {
         args.launch_info.layout = {true, true};
         args.launch_info.kernel_name += "_tn";
     }
     args.kernel_params.problem_shape = {m,n,k,1};
+    args.wide = wide;
     if (args.wide) args.launch_info.kernel_name += "_wide";
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
-    args.cp_size = cp_size;
-    args.aligned_shards = cp_size > 1 && (m / cp_size) % 64 == 0;
-    if (cp_size > 1) args.launch_info.kernel_name += fmt::format("_cp{}", cp_size);
+    args.cp_size = cp_size.value_or(1);
+    args.aligned_shards = args.cp_size > 1 && (m / args.cp_size) % 64 == 0;
+    if (args.cp_size > 1) args.launch_info.kernel_name += fmt::format("_cp{}", args.cp_size);
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;
     const auto stream = current_stream();
-    const int smem = stages * 512 * 64 * sizeof(cutlass::bfloat16_t);
-    auto config = construct_launch_config(runtime->kernel, stream, smem, dim3(39), dim3(512));
+    const int smem = std::get<0>(shared);
+    auto launch = construct_launch_config(runtime->kernel, stream, smem, dim3(sms), dim3(512));
     typename Runtime::Params params{reinterpret_cast<const cutlass::bfloat16_t*>(a.data_ptr()),
         reinterpret_cast<const cutlass::bfloat16_t*>(b.data_ptr()),
         reinterpret_cast<cutlass::bfloat16_t*>(d.data_ptr()),m,n,k,k,k,n,
         {uint32_t(m),uint32_t(n),uint32_t(k),nullptr}};
-    bf16_bias::launch_dense<RowBias>(runtime->kernel, config, params, row_bias);
+    bf16_bias::launch_dense<RowBias>(runtime->kernel, launch, params, row_bias);
     if (const auto log = std::getenv("show_log"); log && isdigit(*log)) {
         int regs = 0, stack = 0;
         hgFuncGetAttribute(&regs, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel);
@@ -1834,12 +1797,8 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     else if (d.scalar_type() == torch::kFloat)
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs, nullptr, layout);
     else {
-        if (layout.a_m_major && layout.b_n_major && buffered_output_shape_stages(m, n, k, true) &&
-            buffered_output_automatic(m, n, k, true) &&
-            bf16_gemm_buffered<false, true>(a, b, d, m, n, k, configs)) return;
-        if (layout.nt() && buffered_output_shape_stages(m, n, k) &&
-            buffered_output_automatic(m, n, k) &&
-            bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
+        if (layout.a_m_major && layout.b_n_major && bf16_gemm_buffered<false, true>(a, b, d, m, n, k, configs)) return;
+        if (layout.nt() && bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, nullptr, layout);
     }
 }

@@ -741,11 +741,16 @@ inline Bf16GemmRSKernelConfig get_bf16_gemm_rs_kernel_config(
 }
 
 inline auto get_bf16_gemm_ag_native_config(int m, int n, int k, std::optional<GemmCommTileConfig> configs,
-                                           bool b_n_major, int owner_rows = 0) {
+                                           bool* memory_policies = nullptr, bool b_n_major = false, int owner_rows = 0) {
     TORCH_CHECK(is_ppu1v5_device(), "AllGather + BF16 GEMM requires PPU0015");
     TORCH_CHECK(m > 0 && n > 0 && n % 2 == 0 && k > 0 && k % 64 == 0, "requires positive M,N,K, even N and K%64=0");
     int wk = 0;
-    auto config = configs ? *configs : get_bf16_gemm_comm_tile(m, n, k, b_n_major, wk, owner_rows, true);
+    bool policies = false, from_lut = false;
+    const int sms_budget = deep_gemm_bf16_common::get_num_tensor_sms_810e();
+    auto config = configs ? *configs : b_n_major ? get_bf16_gemm_comm_tile(m, n, k, true, wk, owner_rows, true)
+        : deep_gemm_bf16_common::get_dense_bf16_nt_config(
+            m, n, k, sms_budget, wk, policies, from_lut, deep_gemm_bf16_common::is_full_m890p(sms_budget));
+    if (memory_policies) *memory_policies = policies;
     auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
     if (!wk)
         wk = bk;
@@ -773,11 +778,14 @@ inline const char* bf16_ag_route_name(Bf16GemmAGRoute route) {
 
 struct Bf16GemmAGConfig {
     Bf16GemmAGTile selected;
-    bool b_n_major;
+    bool b_n_major = false;
     std::optional<ResidentTile> resident;
     int block_k = 64, weight_stages = 0, chunk_rows = 128, warp_k = 0;
     Bf16GemmAGRoute route = Bf16GemmAGRoute::CopyEngine;
-    bool vector_store = false, persistent = false, direct_local = false, local_first = false;
+    bool vector_store = false, persistent = false;
+    bool buffered_output = false;
+    bool projection = false;
+    deep_gemm_bf16_common::DenseBf16Schedule schedule{};
 };
 
 inline void adapt_bf16_ag_native_tile(Bf16GemmAGConfig& plan, int m, int n, int k, int world) {
@@ -1028,7 +1036,7 @@ inline void adapt_bf16_ag_ce_geometry(Bf16GemmAGConfig& plan, int m, int n, int 
     }
     const bool vector = select_bf16_ag_ce_wave(cfg, previous, wk, m, n, k, world, plan.b_n_major);
     sms = std::min(cus, ceil_div(m, bm) * ceil_div(n, bn));
-    plan.selected = get_bf16_gemm_ag_native_config(m, n, k, cfg, plan.b_n_major);
+    plan.selected = get_bf16_gemm_ag_native_config(m, n, k, cfg, nullptr, plan.b_n_major);
     plan.selected.second = wk;
     plan.vector_store = vector;
     plan.chunk_rows = bf16_ag_ce_chunk_rows(rows, k, ceil_div(n, bn), cus);
@@ -1064,7 +1072,7 @@ inline void adapt_bf16_ag_ce_geometry(Bf16GemmAGConfig& plan, int m, int n, int 
                 work(tm, tn) < 0.97 * work(bm, bn)) {
             bm = tm; bn = tn; wm = rm; wn = rn; stages = depth;
             sms = std::min(cus, ceil_div(m, bm) * ceil_div(n, bn));
-            plan.selected = get_bf16_gemm_ag_native_config(m, n, k, cfg, plan.b_n_major);
+            plan.selected = get_bf16_gemm_ag_native_config(m, n, k, cfg, nullptr, plan.b_n_major);
             plan.selected.second = wk;
         }
     }
@@ -1117,7 +1125,7 @@ inline void balance_bf16_ag_ce_waves(Bf16GemmAGConfig& plan, int m, int n, int k
     if (rm > 128 || rm % 16 || rn % 16 || tn % rn || depth < 2 ||
             next_waves >= waves || next_waves * (tm + 2 * tn) >= waves * (bm + 2 * bn)) return;
     plan.selected = get_bf16_gemm_ag_native_config(m, n, k,
-        GemmCommTileConfig{cus, tm, tn, bk, rm, rn, depth, {}}, plan.b_n_major);
+        GemmCommTileConfig{cus, tm, tn, bk, rm, rn, depth, {}}, nullptr, plan.b_n_major);
 }
 
 inline void select_bf16_ag_ce(Bf16GemmAGConfig& plan, int m, int n, int k, int world) {
@@ -1317,13 +1325,15 @@ inline Bf16GemmAGConfig select_bf16_gemm_ag_config(int m, int n, int k, int worl
         plan.route = Bf16GemmAGRoute::WeightExchange;
         return plan;
     }
-    select_bf16_ag_ce(plan, m, n, k, world);
-    // Resident candidates use the CE geometry as their starting point.
+    // NN retains its communication tile. NT only needs this geometry for the resident search.
     const bool bounded_shard = k <= 8192 && int64_t(rows) * k % 256 == 0 &&
         activation_bytes / world <= bf16_ag_persistent_input_budget();
     const bool bounded_grid = m <= kBf16AgSingleWaveRows ||
         (k >= 512 && activation_bytes <= cache && (n > cus * 16 || phase_fits));
-    if (bounded_shard && (bounded_grid || !ce_available))
+    const bool try_resident = bounded_shard && (bounded_grid || !ce_available);
+    if (b_n_major || try_resident)
+        select_bf16_ag_ce(plan, m, n, k, world);
+    if (try_resident)
         select_bf16_ag_resident(plan, m, n, k, world);
     if (b_n_major && plan.route == Bf16GemmAGRoute::CopyEngine)
         adapt_bf16_nn_comm_wave(plan.selected.first, plan.selected.second, m, n, k, rows);
