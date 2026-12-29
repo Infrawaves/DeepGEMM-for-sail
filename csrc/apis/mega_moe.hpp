@@ -225,6 +225,13 @@ static void routed_mega_moe_pre_dispatch(
     const torch::Tensor& x, const torch::Tensor& x_sf, const torch::Tensor& staged_topk_idx,
     const torch::Tensor& staged_topk_weights, const std::optional<int>& num_tokens);
 
+static const int32_t* check_valid_token_count(const Tensor& count, const Tensor& input) {
+    check_tensor(count, torch::kInt32);
+    TORCH_CHECK(count.device() == input.device() && count.numel() == 1,
+                "valid_token_count must be a single int32 on the input device");
+    return count.data_ptr<int32_t>();
+}
+
 static void mega_moe_pre_dispatch(
     const torch::Tensor& x,
     const torch::Tensor& topk_idx,
@@ -235,7 +242,9 @@ static void mega_moe_pre_dispatch(
     const torch::Tensor& buf_topk_weights,
     const int& num_tokens,
     const int& group_size,
-    const std::string& mma_type) {
+    const std::string& mma_type,
+    const OptTensor& valid_token_count) {
+    TORCH_CHECK(!valid_token_count || is_fp4_mma_type(mma_type), "valid_token_count requires FP4 pre-dispatch");
     TORCH_CHECK(x.dim() == 2, "x must be a 2D tensor");
     TORCH_CHECK(num_tokens >= 0 && num_tokens == x.size(0), "num_tokens must match x.shape[0]");
     // Fused peer publication needs the workspace metadata behind the output views.
@@ -290,11 +299,14 @@ static void mega_moe_pre_dispatch(
         const auto b = get_mega_moe_layout<layout::Int8MegaMoEBuffer>(
             ranks, experts, capacity, topk, hidden, intermediate, staging_config);
         check_mega_moe_buffer(buffer, b);
-        mega_moe_pre_dispatch_impl<true>(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights, experts);
+        mega_moe_pre_dispatch_impl<true>(x, topk_idx, topk_weights, buf_x, buf_x_sf,
+                                         buf_topk_idx, buf_topk_weights, experts, nullptr);
     } else {
         const auto b = get_mega_moe_layout(ranks, experts, capacity, topk, hidden, intermediate, staging_config);
         check_mega_moe_buffer(buffer, b);
-        mega_moe_pre_dispatch_impl<false>(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights, experts);
+        const auto count = valid_token_count ? check_valid_token_count(*valid_token_count, x) : nullptr;
+        mega_moe_pre_dispatch_impl<false>(x, topk_idx, topk_weights, buf_x, buf_x_sf,
+                                          buf_topk_idx, buf_topk_weights, experts, count);
     }
 }
 
@@ -808,7 +820,10 @@ static void register_apis(pybind11::module_& m) {
     m.def("fp8_fp8_mega_moe", &fp8_fp8_mega_moe);
     m.def("fp4_fp4_mega_moe", &fp4_fp4_mega_moe);
     m.def("int8_int8_mega_moe", &int8_int8_mega_moe);
-    m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch);
+    m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch,
+          py::arg("x"), py::arg("topk_idx"), py::arg("topk_weights"), py::arg("buf_x"), py::arg("buf_x_sf"),
+          py::arg("buf_topk_idx"), py::arg("buf_topk_weights"), py::arg("num_tokens"), py::arg("group_size"),
+          py::arg("mma_type"), py::arg("valid_token_count") = py::none());
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           pybind11::arg("num_ranks"), pybind11::arg("num_experts"),

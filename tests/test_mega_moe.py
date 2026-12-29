@@ -850,6 +850,46 @@ def test_mega_moe_fp4_mma_aliases(mega_moe_smoke, mega_moe_group, mma_type, fact
         buffer.destroy()
 
 
+@pytest.mark.parametrize("mega_moe_smoke", [CASES[0]], indirect=True, ids=["w4a4"])
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
+def test_mega_moe_fp4_padding_replay(mega_moe_smoke, id_dtype):
+    """Compare full FP4 replay with explicit masking as the live prefix shrinks and grows."""
+    sample = mega_moe_smoke
+    buf = sample.buffer
+    rows = sample.x.size(0)
+    count = torch.full((), rows, dtype=torch.int32, device=sample.x.device)
+    source, routes, scores = sample.x.clone(), sample.ids.clone(), sample.weights.clone()
+    x, ids, weights = source.clone(), routes.to(id_dtype), scores.clone()
+    y = torch.empty_like(x)
+    staged = buf.x[:rows], buf.x_sf[0, 0, :rows], buf.topk_idx, buf.topk_weights
+
+    def pipeline():
+        deep_gemm.mega_moe_pre_dispatch(x, ids, weights, buf.x, buf.x_sf, buf.topk_idx, buf.topk_weights,
+                                        num_tokens=rows, valid_token_count=count)
+        deep_gemm.fp4_fp4_mega_moe(y, sample.w1, sample.w2, buf, **sample.options)
+
+    graph, _ = _capture_pipeline(pipeline)
+    for live in (33, 0, 1, 32, 17, 33):
+        live = min(live, rows)  # The last rank in the distributed fixture has no input rows.
+        count.fill_(live)
+        x.copy_(source)[live:].fill_(float("nan"))
+        weights.copy_(scores)[live:].fill_(float("nan"))
+        sample.x.copy_(source)[live:].zero_()
+        sample.ids.copy_(routes)[live:].fill_(-1)
+        sample.weights.copy_(scores)[live:].zero_()
+        expected_y = sample.pipeline()
+        expected_y[live:].zero_()
+        expected = [t.clone() for t in staged]
+
+        for t in staged:
+            t.view(torch.uint8).fill_(71)
+        y.fill_(float("nan"))
+        graph.replay()
+        for got, want in zip(staged, expected):
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        torch.testing.assert_close(y, expected_y, rtol=0, atol=0)
+
+
 @_smoke_precisions
 def test_mega_moe_smoke_direct_invalid_routes(mega_moe_smoke):
     """Direct workspace IDs must behave like masked routes, including before narrowing."""

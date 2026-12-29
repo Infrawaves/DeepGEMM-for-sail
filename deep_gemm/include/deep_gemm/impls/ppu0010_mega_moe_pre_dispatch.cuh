@@ -134,7 +134,7 @@ __global__ void ppu0010_mega_moe_pre_dispatch(
     const TopkIdx* __restrict__ topk_ids,       // [num_tokens, topk]
     const float* __restrict__ topk_weights,
     uint8_t* data, void* scales, int64_t* ids, float* weights,
-    uint32_t num_tokens, uint32_t capacity) {
+    uint32_t num_tokens, uint32_t capacity, const int32_t* valid_token_count) {
 
     static_assert(Hidden >= 1024 && Hidden % 512 == 0);
     static_assert(TopK >= 1 && TopK <= 32 && NumExperts > 0);
@@ -148,9 +148,11 @@ __global__ void ppu0010_mega_moe_pre_dispatch(
         return;
     }
 
+    // One CTA owns a row. Never load or quantize stale padding (which may be NaN).
+    const bool live = !valid_token_count || static_cast<int32_t>(token) < *valid_token_count;
     if ((Int8 ? tid < TopK : warp == (Threads - 32) / 32 && lane < TopK)) {
         const uint32_t slot = token * TopK + lane;
-        const int expert = normalize_expert_id(topk_ids[slot], NumExperts);
+        const int expert = live ? normalize_expert_id(topk_ids[slot], NumExperts) : -1;
         ids[slot] = expert;
         weights[slot] = expert >= 0 ? topk_weights[slot] : 0.0f;
     }
@@ -160,9 +162,16 @@ __global__ void ppu0010_mega_moe_pre_dispatch(
         quantize_int8_token<Hidden, kInputAligned>(
             row, data + uint64_t(token) * Hidden, static_cast<float*>(scales) + token);
     } else {
-        quantize_fp4_token<Hidden, Threads, kInputAligned>(
-            row, reinterpret_cast<int2*>(data) + uint64_t(token) * (Hidden / 16),
-            static_cast<uint32_t*>(scales) + uint64_t(token) * (Hidden / 128));
+        auto* packed = reinterpret_cast<int2*>(data) + uint64_t(token) * (Hidden / 16);
+        auto* sf = static_cast<uint32_t*>(scales) + uint64_t(token) * (Hidden / 128);
+        if (live) {
+            quantize_fp4_token<Hidden, Threads, kInputAligned>(row, packed, sf);
+        } else {
+            #pragma unroll
+            for (int i = tid; i < Hidden / 16; i += Threads) packed[i] = make_int2(0, 0);
+            #pragma unroll
+            for (int i = tid; i < Hidden / 128; i += Threads) sf[i] = 0;
+        }
     }
 }
 
