@@ -1787,7 +1787,7 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
 
     std::map<std::pair<int, int>, Fp8GemmAGWorkspace> fp8_projections;
 
-    std::optional<std::tuple<torch::Tensor, torch::Tensor, int>> fp8_projection_input(int m, int width) {
+    std::optional<std::tuple<torch::Tensor, torch::Tensor, int, torch::Tensor>> fp8_projection_input(int m, int width) {
         const Fp8GemmAGResources resources{m, width, k, world, num_sms};
         if (!channelwise() || n || !storage.ce_available || m <= 0 || m > max_rows || m % world ||
             width <= 0 || width % 2 || k > 8192 || k % 512 || m / world > 32768)
@@ -1804,7 +1804,9 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
             fp8_projections.emplace(key, std::move(p));
         }
         const auto& p = fp8_projections.at(key);
-        return std::make_tuple(p.packet, p.transport->state, ceil_div(p.geometry.rows, p.operation.chunk_rows));
+        const int64_t pitch = p.packet.size(1);
+        auto gathered = storage.row_packet->buffer.narrow(0, 0, m * pitch).view({m, pitch});
+        return std::make_tuple(p.packet, p.transport->state, ceil_div(p.geometry.rows, p.operation.chunk_rows), gathered);
     }
 
     Bf16GemmAGWorkspace prepare_bf16(const Bf16GemmAGConfig& plan, GemmCommShape shape, bool automatic) {

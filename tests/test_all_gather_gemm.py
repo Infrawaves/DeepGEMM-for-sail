@@ -1342,6 +1342,29 @@ def check_promotion(m, n, k):
     return dict(m=m, n=n, k=k, relative=worst, changed_input_graph=True, cancellation=True)
 
 
+def check_gathered_fp8_gemm(tp):
+    # Feed the same shape with packed and strided scales to exercise the JIT key.
+    m, n, k = tp * 257, 144, 7168
+    rng = torch.Generator(device="cuda").manual_seed(983)
+    data, scale = make_weight(m, k, "channelwise", rng)
+    weight = make_weight(n, k, "channelwise", rng)
+    expected = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+    deep_gemm.fp8_gemm_nt((data, scale), weight, expected)
+    interleaved = expected.view(tp, -1, n).transpose(0, 1).reshape(m, n)
+    out = torch.empty_like(expected)
+    for padding in (128, 64):
+        packet = torch.empty((m, k + padding), device="cuda", dtype=torch.uint8)
+        a = packet[:, :k].view(torch.float8_e4m3fn)
+        s = packet[:, k:k + 4].view(torch.float32)
+        a.copy_(data)
+        s.copy_(scale)
+        for lhs, cp in (((a, s), tp), ((a, s), 1), ((a, scale), 1), ((data, s), tp)):
+            out.fill_(float("nan"))
+            deep_gemm.fp8_gemm_nt(lhs, weight, out, cp_size=cp)
+            check_output(out, interleaved if cp > 1 else expected)
+    return dict(gathered_fp8=True, m=m, n=n, k=k, tp=tp)
+
+
 def check_channelwise(args, group):
     tp = group.size()
     records = [check_case(group, args, "channelwise", shape, route, wrap=wrap)
@@ -1366,6 +1389,7 @@ def check_channelwise(args, group):
                ]]
     if group.rank() == 0:
         records.append(check_promotion(80, 24832, 7168))
+        records.append(check_gathered_fp8_gemm(tp))
     dist.barrier()
     records.extend(check_fp8_api(group, "channelwise", k, chunk)
                    for k, chunk in ((128, 0), (256, 0), (256, 2), (512, 0)))

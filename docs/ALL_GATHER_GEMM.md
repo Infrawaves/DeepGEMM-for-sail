@@ -398,6 +398,28 @@ fixed-shape workspace and pass the BF16 shard directly.
 Collectively reset reusable workspaces before 2**31 calls.
 CE uses full-width logical epochs with modular wire readiness.
 
+### Reuse the gathered channelwise input
+
+For a prepared FP8 projection on PPU1.5, the caller packs the local rows and
+advances the CE epoch on the calling stream before each projection. After
+the projection, `gathered_input` exposes rank-major views of the E4M3 values
+and per-token FP32 scales. A second channelwise GEMM can use both views
+directly, with no repacking or second AllGather.
+
+```python
+projection = workspace.prepare_fp8_projection(M, N, interleave=True)
+if projection is not None:
+    quant_fp8_packet(local, projection.local_packet, projection.epoch_state,
+                     workspace.rank, workspace.world, workspace.num_sms, projection.ready_chunks)
+    projection(qkvg_weight, qkvg_out)
+    deep_gemm.fp8_gemm_nt(projection.gathered_input, gate_weight, gate_out, cp_size=workspace.world)
+```
+
+Here `quant_fp8_packet` is the caller's producer and both weights are
+`(codes, scales)` pairs. Set `cp_size` to write row `i` of shard `r` at
+`i * cp_size + r`. The default is rank-major output. Complete both GEMMs on
+the same stream before reusing the workspace, including during graph replay.
+
 ## Shapes, streams and lifetime
 
 - TP is 2, 4 or 8. Each rank supplies the same positive row count: M must be

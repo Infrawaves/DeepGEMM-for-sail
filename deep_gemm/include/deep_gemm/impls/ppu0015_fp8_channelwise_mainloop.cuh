@@ -33,6 +33,40 @@ struct Fp8ChannelwiseMainloop : MainloopPPUAiuA8W8<Stages_, Schedule_, DenseS2Op
     static constexpr bool DenseS2Opt = DenseS2Opt_;
 };
 
+// A tile spanning CP shards cannot use a single row stride. Map each
+// packed BF16 pair to (local row, rank) with the native output conversion.
+template <int CPSize, class Base> struct Fp8InterleavedEpilogue : Base {
+    const typename Base::Params& params;
+
+    CUTLASS_DEVICE Fp8InterleavedEpilogue(const typename Base::Params& params,
+                                         const typename Base::SharedStorage& storage) : Base(params, storage), params(params) {}
+
+    template <class Problem, class Tile, class Coord, class Acc, class Mma, class Residue>
+    CUTLASS_DEVICE void operator()(const Problem& problem, const Tile& blk_shape, const Coord& block,
+                                   const Acc& accumulators, const Mma& tiled_mma, const Residue&,
+                                   int thread_idx, char*) {
+        using namespace cute;
+        const int M = get<0>(problem), N = get<1>(problem);
+        const int rows = M / CPSize;
+        const auto m_block_idx = get<0>(block), n_block_idx = get<1>(block);
+        auto coords = tiled_mma.get_thread_slice(thread_idx).partition_C(
+            make_identity_tensor(take<0, 2>(blk_shape)));
+        using Fragment = typename Base::FragmentAccumulator;
+        typename Base::ThreadEpilogueOp convert(params.thread);
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size(accumulators); i += Base::kOutputAlignment) {
+            const int r = m_block_idx * size<0>(blk_shape) + get<0>(coords(i));
+            const int c = n_block_idx * size<1>(blk_shape) + get<1>(coords(i));
+            if (r < M && c < N) {
+                const int row = (r % rows) * CPSize + r / rows;
+                auto pair = convert(*reinterpret_cast<const Fragment*>(&accumulators(i)));
+                auto dst = params.ptr_D + int64_t(row) * N + c;
+                *reinterpret_cast<decltype(pair)*>(dst) = pair;
+            }
+        }
+    }
+};
+
 } // namespace cutlass::gemm
 
 namespace cutlass::gemm::collective {
