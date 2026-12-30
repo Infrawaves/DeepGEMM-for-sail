@@ -477,6 +477,7 @@ struct Fp8GemmAGKernelConfig {
     Fp8GemmAGProducer producer = Fp8GemmAGProducer::Ready;
     int producer_ctas = 0, chunk_rows = 0, split_k_parts = 1;
     int promotion = 0, warp_k = 1;
+    bool promote_fp8 = false, projection = false;
     bool local_first = false, late_wait = false, local_wave = false, native_mma = false;
 };
 
@@ -511,6 +512,8 @@ struct Fp8GemmAGConfig {
     bool scale_stripes = false;
     bool late_wait = false, rank_packet = false, local_wave = false;
     bool native_mma = false, bulk_scales = false;
+    bool projection = false;
+    bool allow_promotion = true;
 
     static Fp8GemmAGConfig peer(std::optional<GemmCommTileConfig> config, Fp8GemmAGProducer producer,
                               int warp_k = 1, int promotion = 0, int actors = 0) {
@@ -540,7 +543,7 @@ inline std::optional<Fp8GemmAGConfig> fp8_ag_required_native_layout(const Fp8Gem
 }
 
 inline GemmCommTileConfig get_fp8_gemm_ag_native_config(int m, int n, int k, int world, bool channelwise,
-                                             std::optional<GemmCommTileConfig> configs) {
+                                             std::optional<GemmCommTileConfig> configs, bool promote = true) {
     TORCH_CHECK(is_ppu1v5_device(), "FP8 AllGather GEMM requires PPU0015");
     validate_fp8_ag_shape(m, n, k, world);
     const int sms = configs ? std::get<0>(*configs) : get_num_sms();
@@ -564,7 +567,7 @@ inline GemmCommTileConfig get_fp8_gemm_ag_native_config(int m, int n, int k, int
         const auto [bm, bn, bk, wm, wn, stages] = *tile;
         config = {sms, bm, bn, bk, wm, wn, stages, {}};
     }
-    if (channelwise && !configs && !from_runtime_lut)
+    if (channelwise && promote && !configs && !from_runtime_lut)
         config = constrain_fp8_promotion_config(config, k, m, n);
     auto& [budget, bm, bn, bk, wm, wn, stages, smem] = config;
     validate_fp8_ag_tile({bm, bn, bk, wm, wn, stages}, channelwise);
@@ -575,11 +578,23 @@ inline GemmCommTileConfig get_fp8_gemm_ag_native_config(int m, int n, int k, int
     return config;
 }
 
+// Use the dense tile and accumulation policy. Row packets keep each token
+// and its scale under one ready flag, even when a tile spans two ranks.
+inline Fp8GemmAGConfig fp8_projection_config(const Fp8GemmAGResources& r) {
+    const bool allow_promotion = dense_fp8_promotion_enabled();
+    const auto tile = get_fp8_gemm_ag_native_config(r.m, r.n, r.k, r.world, true, std::nullopt, allow_promotion);
+    auto plan = Fp8GemmAGConfig::packet(tile, std::min(r.rows(), std::get<1>(tile)));
+    plan.allow_promotion = allow_promotion;
+    plan.promotion = 1;  // Promote at tile boundaries for long K.
+    plan.projection = true;
+    return plan;
+}
+
 // Packet layouts must satisfy the native consumer's scale pitch and ownership boundaries.
 inline GemmCommTileConfig resolve_fp8_ag_tile(const Fp8GemmAGConfig& plan, GemmCommShape shape,
                                              int world, bool channelwise) {
     const auto [m, n, k] = shape;
-    if (plan.config && plan.family == Fp8GemmAGFamily::Peer && plan.warp_k == 1)
+    if (plan.projection || (plan.config && plan.family == Fp8GemmAGFamily::Peer && plan.warp_k == 1))
         return *plan.config;
     auto tile = get_fp8_gemm_ag_native_config(m, n, k, world, channelwise, plan.config);
     if (channelwise || plan.config || !(plan.rank_packet || plan.scale_stripes))
@@ -604,7 +619,10 @@ inline Fp8GemmAGKernelConfig resolve_fp8_ag_protocol(const Fp8GemmAGConfig& plan
     Fp8GemmAGKernelConfig op;
     op.chunk_rows = plan.chunk_rows;
     op.warp_k = plan.warp_k;
-    op.promotion = plan.promotion;
+    // Promotion mode zero means per-atom accumulation when promotion is enabled.
+    op.promote_fp8 = channelwise && plan.allow_promotion && fp8_dense_needs_promotion(shape.k);
+    op.promotion = op.promote_fp8 ? plan.promotion : 0;
+    op.projection = plan.projection;
     if (plan.family == Fp8GemmAGFamily::Peer) {
         if (!quantize)
             return op;

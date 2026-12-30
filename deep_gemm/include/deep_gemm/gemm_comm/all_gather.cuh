@@ -29,7 +29,8 @@ struct Fp8GemmAGPolicy {
     static constexpr bool PacketLateWait = false, ProducerWait = false, OrderedPhases = false;
     static constexpr bool StaticNativeShape = false, PrefetchAllB = false, WeightHint = false;
     static constexpr bool ColumnReuse = false;
-    static constexpr bool PromoteFp8 = true;
+    static constexpr bool PromoteFp8 = true, Interleave = false;
+    static constexpr uint32_t RankOrder = 0;
 };
 
 template <int M_, int N_, int K_, int World_, int Rank_, int BM_, int BN_, int BK_, class Policy = Fp8GemmAGPolicy>

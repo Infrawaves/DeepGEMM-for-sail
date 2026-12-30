@@ -843,6 +843,10 @@ struct GemmAGStorage {
     };
     std::optional<Native> native = std::nullopt;
 
+    // Prepared channelwise projections share one symmetric allocation and CE epochs.
+    std::optional<GemmAGBuffer> row_packet;
+    std::shared_ptr<GemmAGTransport> packet_transport;
+
     // Two alternating M*K phases share tickets only when the same number of
     // CTAs advance them, with the same producer count and flag protocol.
     using ResidentLayout = std::tuple<int, int, int, bool, bool>;
@@ -933,7 +937,7 @@ struct GemmAGStorage {
     }
 
     void prepare_native(Fp8GemmAGWorkspace& plan, int groups, int bm, bool quantize);
-    void prepare_packet(Fp8GemmAGWorkspace& plan, int groups, int padding, int tile) const;
+    void prepare_packet(Fp8GemmAGWorkspace& plan, int groups, int padding, int tile);
 };
 
 using GemmAGResources = std::tuple<int, int, int, int>;
@@ -1018,6 +1022,8 @@ class Fp8GemmAGRuntime final : public LaunchRuntime<Fp8GemmAGRuntime<Native_, Ch
         int m, n, k, rank, world, packet_padding;
         Fp8GemmAGKernelConfig operation;
         Fp8GemmAGProtocol protocol;
+        uint32_t rank_order = 0;
+        bool interleave = false;
     };
     static std::string generate(const Args& a) {
         auto code = generate_impl(a);
@@ -1035,8 +1041,8 @@ class Fp8GemmAGRuntime final : public LaunchRuntime<Fp8GemmAGRuntime<Native_, Ch
                                a.operation.transport, a.operation.producer, a.operation.producer_ctas,
                                a.operation.chunk_rows, a.operation.split_k_parts, a.operation.local_first, a.packet_padding,
                                a.operation.late_wait, a.operation.local_wave, a.operation.native_mma,
-                               a.operation.promotion, ce_column_expand(a),
-                               a.kernel_params.hw_info.cu_count);
+                               a.operation.promotion, a.operation.promote_fp8, ce_column_expand(a),
+                               a.kernel_params.hw_info.cu_count, a.rank_order, a.interleave);
     }
     static bool use_ce_column_reuse(const Args& a) {
         const auto& protocol = a.protocol;
@@ -1090,6 +1096,8 @@ struct AllGatherPolicy : gemm_comm::Fp8GemmAGPolicy {{
     static constexpr bool StaticNativeShape = {18}, PrefetchAllB = {19}, WeightHint = {20}, ColumnReuse = {21};
     static constexpr bool PromoteFp8 = {22};
     static constexpr int ColumnExpand = {31}, NumSms = {32};
+    static constexpr uint32_t RankOrder = {33}u;
+    static constexpr bool Interleave = {34};
 }};
 using AllGather = gemm_comm::Fp8GemmAGProblem<{23},{24},{25},{26},{27},{28},{29},{30},AllGatherPolicy>;
 )",
@@ -1106,9 +1114,9 @@ using AllGather = gemm_comm::Fp8GemmAGProblem<{23},{24},{25},{26},{27},{28},{29}
             int(ordered || (Channelwise && p.per_peer)), int(use_static_native_shape(a)),
             int(p.blockwise_prefetch || ((late_stripes || late_rank) && geometry(a).prefetch_all_weights())),
             int(!Channelwise && ((p.scale_stripes && !late_stripes) || (p.tile_packet && !late_rank))),
-            int(use_ce_column_reuse(a)), int(Channelwise && fp8_dense_needs_promotion(a.k)), a.m, a.n, a.k, a.world, compiled_rank(a),
+            int(use_ce_column_reuse(a)), int(a.operation.promote_fp8), a.m, a.n, a.k, a.world, compiled_rank(a),
             a.launch_info.block_m, a.launch_info.block_n, a.launch_info.block_k, ce_column_expand(a),
-            a.kernel_params.hw_info.cu_count);
+            a.kernel_params.hw_info.cu_count, a.rank_order, int(a.interleave));
     }
 
     static std::string generate_impl(const Args& a) {
@@ -1507,7 +1515,9 @@ struct Fp8GemmAGWorkspace final {
     Fp8GemmAGKernelConfig operation;
     Fp8GemmAGProtocol protocol;
     Fp8GemmAGLaunchGeometry geometry;
-    bool bulk_scales = false, warmed = false;
+    bool bulk_scales = false;
+    bool warmed[2] = {};
+    AgTwoStageOrder order;
 
     const char* route_name() const {
         if (kind == Kind::Prequantized) return transport ? "native" : "peer";
@@ -1522,7 +1532,6 @@ struct Fp8GemmAGWorkspace final {
         const int alignment = kind == Kind::Prequantized || !channelwise ? 16 : 8;
         TORCH_CHECK(reinterpret_cast<uintptr_t>(a.first.data_ptr()) % alignment == 0,
                     "FP8 AllGather activation requires ", alignment, "-byte alignment");
-        if (!warmed) require_gemm_ag_warmup();
         const bool staged = kind == Kind::Packet || kind == Kind::Native;
         // Native CE reads the caller's scale strides at launch. Recorded peer
         // transfers use a compact local scale view and immutable peer metadata.
@@ -1543,12 +1552,14 @@ struct Fp8GemmAGWorkspace final {
         GemmAGResources result{};
         const auto run_consumer = [&] { result = inspect_or_launch_gemm_ag(consumer, launch); };
         if (kind == Kind::Packet) {
-            pack_fp8_gemm_ag(a.first, packet, channelwise, transport->state, world, rank,
-                             protocol.tile_packet, geometry.packet_tile_rows, protocol.scale_stripes, launch,
-                             ceil_div(geometry.rows, operation.chunk_rows));
+            // For prepared projections the caller has packed the local rows and advanced the epoch.
+            if (!operation.projection)
+                pack_fp8_gemm_ag(a.first, packet, channelwise, transport->state, world, rank,
+                                 protocol.tile_packet, geometry.packet_tile_rows, protocol.scale_stripes, launch,
+                                 ceil_div(geometry.rows, operation.chunk_rows));
             if (launch)
                 pending = transport->enqueue(send, 0, operation.chunk_rows / (protocol.tile_packet ? 32 : 1),
-                                             true, run_consumer);
+                                             true, run_consumer, order);
         } else if (kind == Kind::Native || (kind == Kind::Prequantized && transport)) {
             const bool raw = kind == Kind::Native;
             stage_fp8_gemm_ag(operand.first, operand.second, state, world, rank, raw ? m / world : std::get<1>(config),
@@ -1562,7 +1573,6 @@ struct Fp8GemmAGWorkspace final {
         if (!pending) run_consumer();
         if (pending)
             transport->finish(*pending, kind != Kind::Prequantized, kind == Kind::Prequantized);
-        if (launch) warmed = true;
         return result;
     }
 };
@@ -1588,10 +1598,14 @@ inline void GemmAGStorage::prepare_native(Fp8GemmAGWorkspace& p, int groups, int
     p.transport = native->transport;
 }
 
-inline void GemmAGStorage::prepare_packet(Fp8GemmAGWorkspace& p, int groups, int padding, int tile) const {
+inline void GemmAGStorage::prepare_packet(Fp8GemmAGWorkspace& p, int groups, int padding, int tile) {
     const int unit = tile ? 32 : 1;
     const int width = k + padding, rows = p.m / world;
-    auto b = carrier(p.m / unit, width / 2 * unit);
+    if (p.operation.projection && !row_packet) {
+        row_packet = carrier(max_rows, width / 2);
+        packet_transport = row_packet->transport(rank);
+    }
+    const auto& b = p.operation.projection ? *row_packet : carrier(p.m / unit, width / 2 * unit);
     p.packet = b.buffer.narrow(0, int64_t(rank) * rows * width, int64_t(rows) * width).view({rows, width});
     p.packet.zero_();
     if (tile) {
@@ -1607,7 +1621,7 @@ inline void GemmAGStorage::prepare_packet(Fp8GemmAGWorkspace& p, int groups, int
                              int64_t{0}, int64_t{0}, int64_t(num_sms)}, b.peers.options());
     retain({scales, p.state});
     p.send = p.packet.view(torch::kBFloat16).view({-1, width / 2 * unit});
-    p.transport = b.transport(rank);
+    p.transport = p.operation.projection ? packet_transport : b.transport(rank);
 }
 
 inline Fp8GemmAGWorkspace prepare_fp8_gemm_ag(const Fp8GemmAGConfig& plan, GemmCommShape shape, int rank,
@@ -1622,7 +1636,8 @@ inline Fp8GemmAGWorkspace prepare_fp8_gemm_ag(const Fp8GemmAGConfig& plan, GemmC
     // A process-local LUT can change the selected transport even with identical factory arguments.
     storage.owner.attr("check_plan")(m, n, k, config, int(op.transport), int(op.producer), op.producer_ctas,
                                      op.chunk_rows, op.split_k_parts, op.promotion, op.warp_k, op.local_first,
-                                     op.late_wait, op.local_wave, op.native_mma, plan.padding, plan.bulk_scales);
+                                     op.late_wait, op.local_wave, op.native_mma, plan.padding, plan.bulk_scales,
+                                     op.projection, op.promote_fp8);
     TORCH_CHECK(storage.ce_available || !protocol.copy_engine,
                 "FP8 AllGather plan requires the HGGC copy-engine extension, but a rank lacks a supported CE ABI");
     const auto geometry = resolve_fp8_gemm_ag_launch(shape, world, channelwise, config, op, protocol, plan.padding);
@@ -1695,7 +1710,7 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
           recorded_tile(tile), recorded_chunk(chunk_rows),
           storage{std::move(storage), rank, world, max_rows, k, num_sms} {
         TORCH_CHECK((world == 2 || world == 4 || world == 8) && k > 0, "invalid AllGather context");
-        if (kind == GemmCommKind::BF16 && world == AgTwoStageOrder::World) {
+        if ((kind == GemmCommKind::BF16 || channelwise()) && world == AgTwoStageOrder::World) {
             rank_order = this->storage.owner.attr("rank_order").cast<std::vector<int>>();
             order = make_ag_two_stage_order(rank_order, rank);
             require_two_stage = this->storage.owner.attr("two_stage").cast<std::string>() == "1";
@@ -1714,18 +1729,18 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
     bool channelwise() const { return kind == GemmCommKind::FP8Channelwise; }
 
     GemmCommShape validate(const torch::Tensor& input, const torch::Tensor& weight, const torch::Tensor& out,
-                           bool b_n_major = false) const {
+                           bool b_n_major = false, bool projection = false) const {
         validate_device(input);
         const auto weight_type = kind == GemmCommKind::BF16 ? torch::kBFloat16 : torch::kFloat8_e4m3fn;
         if (!input.is_cuda() || input.device() != weight.device() || input.device() != out.device() ||
-            input.scalar_type() != (n ? torch::kBFloat16 : weight_type) || weight.scalar_type() != weight_type ||
+            input.scalar_type() != (projection ? torch::kUInt8 : n ? torch::kBFloat16 : weight_type) || weight.scalar_type() != weight_type ||
             out.scalar_type() != torch::kBFloat16 || !input.is_contiguous() || !weight.is_contiguous() || !out.is_contiguous())
             throw pybind11::value_error("AllGather operand dtype, layout or workspace device mismatch");
         if (reinterpret_cast<uintptr_t>(out.data_ptr()) % 4)
             throw pybind11::value_error("AllGather GEMM requires a 4-byte-aligned output");
         TORCH_CHECK(get_num_sms() == num_sms, "set the SM budget before allocating the workspace");
         if (input.dim() != 2 || weight.dim() != 2 || out.dim() != 2 || input.size(0) <= 0 ||
-            input.size(0) > max_rows / world || input.size(1) != k || weight.size(b_n_major ? 0 : 1) != k ||
+            input.size(0) > max_rows / world || (!projection && input.size(1) != k) || weight.size(b_n_major ? 0 : 1) != k ||
             out.size(1) <= 0 || out.size(1) > std::numeric_limits<int>::max() || out.size(1) % 2 ||
             out.size(0) != input.size(0) * world || out.size(1) != weight.size(b_n_major ? 1 : 0) ||
             (n && (out.size(1) != n || out.size(0) != max_rows)))
@@ -1768,6 +1783,28 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
         }
         transport->initialize_transport();
         return transport->payloads[rank].narrow(0, 0, int64_t(m) * k).view({m, k});
+    }
+
+    std::map<std::pair<int, int>, Fp8GemmAGWorkspace> fp8_projections;
+
+    std::optional<std::tuple<torch::Tensor, torch::Tensor, int>> fp8_projection_input(int m, int width) {
+        const Fp8GemmAGResources resources{m, width, k, world, num_sms};
+        if (!channelwise() || n || !storage.ce_available || m <= 0 || m > max_rows || m % world ||
+            width <= 0 || width % 2 || k > 8192 || k % 512 || m / world > 32768)
+            return std::nullopt;
+        const auto key = std::make_pair(m, width);
+        if (!fp8_projections.count(key)) {
+            require_gemm_ag_warmup();
+            if (require_two_stage)
+                TORCH_CHECK(order.ranks, "DG_AG_2STAGE=1 requires two paired four-card ICN cliques");
+            const auto plan = fp8_projection_config(resources);
+            auto p = prepare_fp8_gemm_ag(plan, {m, width, k}, rank, world, true, true, storage);
+            p.order = order;
+            p.transport->initialize_transport();
+            fp8_projections.emplace(key, std::move(p));
+        }
+        const auto& p = fp8_projections.at(key);
+        return std::make_tuple(p.packet, p.transport->state, ceil_div(p.geometry.rows, p.operation.chunk_rows));
     }
 
     Bf16GemmAGWorkspace prepare_bf16(const Bf16GemmAGConfig& plan, GemmCommShape shape, bool automatic) {
@@ -1860,13 +1897,22 @@ inline GemmAGResources bf16_gemm_ag(const torch::Tensor& a, const torch::Tensor&
 template <class Kernel>
 inline GemmAGResources fp8_gemm_ag(const torch::Tensor& a, const torch::Tensor& scale, const GemmCommFp8Operand& b,
                                    const torch::Tensor& out, GemmAGContext& ctx, GemmCommShape shape,
-                                   const std::optional<GemmCommTileConfig>& configs, bool launch, const Kernel& kernel) {
-    auto& p = std::get<Fp8GemmAGWorkspace>(ctx.get(shape, configs));
-    const GemmCommFp8Operand operand{a, ctx.n ? p.scales : scale};
+                                   const std::optional<GemmCommTileConfig>& configs, bool launch, const Kernel& kernel,
+                                   bool interleave = false, bool projection = false) {
+    auto& p = projection ? ctx.fp8_projections.at({shape.m, shape.n}) :
+        std::get<Fp8GemmAGWorkspace>(ctx.get(shape, configs));
+    if (projection)
+        TORCH_CHECK(a.is_same(p.packet), "prepared projection requires its local FP8 packet");
+    const GemmCommFp8Operand operand{a, ctx.n || projection ? p.scales : scale};
+    // Both stores share the same CE plan, but each JIT kernel must be warm before capture.
+    auto& warmed = p.warmed[interleave];
+    if (!warmed) require_gemm_ag_warmup();
     launch = launch && !is_compile_only();
-    return launch_gemm_ag(ctx, shape, launch, configs, 0, p.route_name(), [&] {
+    auto resources = launch_gemm_ag(ctx, shape, launch, configs, 0, p.route_name(), [&] {
         return p.run(operand, b, out, launch, kernel);
-    });
+    }, projection ? (p.order.ranks ? "two_stage" : "one_stage") : nullptr);
+    if (launch) warmed = true;
+    return resources;
 }
 
 inline pybind11::dict fp8_gemm_ag_config_dict(const Fp8GemmAGConfig& plan) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deep_gemm/gemm_comm/all_gather.cuh>
+#include <deep_gemm/gemm_comm/bf16_gemm_comm.cuh>
 #include <deep_gemm/gemm_comm/reduce_scatter.cuh>
 #if defined(DG_GEMM_RS_M) && __HGGC_ARCH__ == 150
 #define __syncthreads() deep_gemm::gemm_comm::mainloop_sync()
@@ -291,6 +292,40 @@ class Fp8ChannelwiseGemmRS
 
 #endif
 
+// A tile spanning CP shards cannot use a single row stride. Map each
+// packed BF16 pair to (local row, rank) with the native output conversion.
+template <class AG, class Base> struct Fp8InterleavedEpilogue {
+    const typename Base::Params& params;
+
+    CUTLASS_DEVICE Fp8InterleavedEpilogue(const typename Base::Params& params,
+                                         const typename Base::SharedStorage&) : params(params) {}
+
+    template <class Problem, class Tile, class Coord, class Acc, class Mma, class Residue>
+    CUTLASS_DEVICE void operator()(const Problem&, const Tile& blk_shape, const Coord& block,
+                                   const Acc& accumulators, const Mma& tiled_mma, const Residue&,
+                                   int thread_idx, char*) {
+        using namespace cute;
+        constexpr int Rows = AG::M / AG::World;
+        constexpr uint32_t N = AG::N;
+        const auto m_block_idx = get<0>(block), n_block_idx = get<1>(block);
+        auto coords = tiled_mma.get_thread_slice(thread_idx).partition_C(
+            make_identity_tensor(take<0, 2>(blk_shape)));
+        using Fragment = typename Base::FragmentAccumulator;
+        typename Base::ThreadEpilogueOp convert(params.thread);
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size(accumulators); i += Base::kOutputAlignment) {
+            const int r = m_block_idx * AG::BM + get<0>(coords(i));
+            const int c = n_block_idx * AG::BN + get<1>(coords(i));
+            if (r < AG::M && c < N) {
+                const int row = (r % Rows) * AG::World + r / Rows;
+                auto pair = convert(*reinterpret_cast<const Fragment*>(&accumulators(i)));
+                auto dst = params.ptr_D + int64_t(row) * N + c;
+                *reinterpret_cast<decltype(pair)*>(dst) = pair;
+            }
+        }
+    }
+};
+
 template <class AG, class ProblemShape_, class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_>
 class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<ProblemShape_, CollectiveMainloop_,
                                                                            CollectiveEpilogue_, TileScheduler_> {
@@ -424,7 +459,10 @@ class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<Probl
                         constexpr int CeWaveRows = AG::ChunkRows;
                         constexpr int RequestedCT = CeWaveRows / AG::BM > 0 ? CeWaveRows / AG::BM : 1;
                         constexpr int CT = LT > 0 ? (RequestedCT < LT ? RequestedCT : LT) : 1;
-                        if constexpr (AG::CopyEngine && LT % CT == 0) {
+                        if constexpr (AG::RankOrder) {
+                            m_block_idx = TwoStageAgSchedule::row<LT * AG::BM, AG::BM, AG::ChunkRows>(
+                                m_block_idx, AG::RankOrder) / AG::BM;
+                        } else if constexpr (AG::CopyEngine && LT % CT == 0) {
                             if (m_block_idx < LT)
                                 m_block_idx += AG::Rank * LT;
                             else {
@@ -580,8 +618,19 @@ class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<Probl
                 params_epilogue_local.ptr_C += deep_scheduler.curr_offset_c();
                 params_epilogue_local.ptr_D += deep_scheduler.curr_offset_c();
 
-                // Epilogue and write to gD
-                CollectiveEpilogue epilogue{params_epilogue_local, shared_storage.tensors.epilogue};
+                // Whole tiles stay within one CP shard. Only the destination
+                // base and stride change for the native epilogue.
+                constexpr int Rows = AG::M / AG::World;
+                constexpr bool WholeShards = Rows % AG::BM == 0;
+                if constexpr (AG::Interleave && WholeShards) {
+                    constexpr int Tiles = Rows / AG::BM;
+                    params_epilogue_local.ptr_D += (m_block_idx / Tiles) * N;
+                    get<0>(params_epilogue_local.dD) *= AG::World;
+                    get<0>(blk_coord_mnkl) %= Tiles;
+                }
+                using Epilogue = std::conditional_t<AG::Interleave && !WholeShards,
+                                                    Fp8InterleavedEpilogue<AG, CollectiveEpilogue>, CollectiveEpilogue>;
+                Epilogue epilogue{params_epilogue_local, shared_storage.tensors.epilogue};
                 epilogue(problem_shape_MNKL, blk_shape, blk_coord_mnkl, accumulators, tiled_mma, residue_mnk,
                          thread_idx, (char *)&shared_storage.tensors.epilogue);
             }
