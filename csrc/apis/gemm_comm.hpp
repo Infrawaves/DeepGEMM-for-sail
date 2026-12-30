@@ -94,12 +94,13 @@ inline GemmAGResources bf16_all_gather_gemm_nn(const torch::Tensor& a, const tor
 inline GemmAGResources fp8_all_gather_gemm_nt(const std::variant<torch::Tensor, GemmCommFp8Operand>& lhs,
                                              const GemmCommFp8Operand& b, const torch::Tensor& out,
                                              GemmAGContext& ctx, const std::optional<GemmCommTileConfig>& configs,
-                                             bool launch) {
+                                             bool launch, bool interleave, bool projection) {
     const bool raw = std::holds_alternative<torch::Tensor>(lhs);
-    TORCH_CHECK(ctx.kind != GemmCommKind::BF16 && raw == (ctx.n != 0), "invalid FP8 AllGather workspace");
+    TORCH_CHECK(ctx.kind != GemmCommKind::BF16 && raw == (ctx.n != 0 || projection),
+                "invalid FP8 AllGather workspace");
     TORCH_CHECK(!raw || !configs, "BF16-input FP8 requires automatic configs; omit configs");
     const auto& a = raw ? std::get<torch::Tensor>(lhs) : std::get<GemmCommFp8Operand>(lhs).first;
-    const auto shape = ctx.validate(a, b.first, out);
+    const auto shape = ctx.validate(a, b.first, out, false, projection);
     const auto& scale = raw ? torch::Tensor{} : std::get<GemmCommFp8Operand>(lhs).second;
     const int groups = ctx.channelwise() ? 1 : shape.k / 128;
     if (b.second.device() != a.device() || b.second.scalar_type() != torch::kFloat32 ||
@@ -110,8 +111,12 @@ inline GemmAGResources fp8_all_gather_gemm_nt(const std::variant<torch::Tensor, 
         b.second.dim() != 2 || b.second.size(0) != (ctx.channelwise() ? shape.n : ceil_div(shape.n, 128)) ||
         b.second.size(1) != groups || !b.second.is_contiguous())
         throw pybind11::value_error("invalid FP8 scales");
-    if (ctx.channelwise())
-        return fp8_gemm_ag(a, scale, b, out, ctx, shape, configs, launch, prepare_channelwise_gemm_ag_kernel);
+    if (ctx.channelwise()) {
+        const auto prepare = [interleave](const auto& lhs, const auto& rhs, const auto& d, const auto& workspace) {
+            return prepare_channelwise_gemm_ag_kernel(lhs, rhs, d, workspace, interleave);
+        };
+        return fp8_gemm_ag(a, scale, b, out, ctx, shape, configs, launch, prepare, interleave, projection);
+    }
     return fp8_gemm_ag(a, scale, b, out, ctx, shape, configs, launch, prepare_blockwise_gemm_ag_kernel);
 }
 
@@ -141,6 +146,7 @@ inline void register_apis(pybind11::module_& m) {
         .def_static("has_copy_engine", &HggcCopyEngine::available)
         .def_static("icn_neighbors", &hggc_icn_neighbors)
         .def("bf16_projection_input", &GemmAGContext::bf16_projection_input)
+        .def("fp8_projection_input", &GemmAGContext::fp8_projection_input)
         .def("bf16_route", [](const GemmAGContext& ctx, int m, int n, bool projection) {
             const auto& ws = projection ? ctx.projections.at({m, n}) : std::get<Bf16GemmAGWorkspace>(
                 ctx.configs.at(GemmCommKind::BF16, {m, n, ctx.k}, ctx.world, {}));
@@ -157,7 +163,8 @@ inline void register_apis(pybind11::module_& m) {
     m.def("_bf16_all_gather_gemm_nn", &bf16_all_gather_gemm_nn, py::arg("a"), py::arg("b"), py::arg("out"),
           py::arg("workspace"), py::arg("configs") = std::nullopt, py::arg("chunk_rows") = 0, py::arg("launch") = true);
     m.def("_fp8_all_gather_gemm_nt", &fp8_all_gather_gemm_nt, py::arg("a"), py::arg("b"), py::arg("out"),
-          py::arg("workspace"), py::arg("configs") = std::nullopt, py::arg("launch") = true);
+          py::arg("workspace"), py::arg("configs") = std::nullopt, py::arg("launch") = true,
+          py::arg("interleave") = false, py::arg("projection") = false);
     m.def("_gemm_comm_gemm_ag_config", &inspect_gemm_ag_config, py::arg("kind"), py::arg("m"), py::arg("n"),
           py::arg("k"), py::arg("world"), py::arg("configs") = std::nullopt, py::arg("quantize") = false);
 }

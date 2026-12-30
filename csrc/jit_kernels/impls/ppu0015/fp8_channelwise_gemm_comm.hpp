@@ -98,7 +98,8 @@ using Fp8ChannelwiseGemmAGRuntime = Fp8GemmAGRuntime<PPU0015_DenseINT8GemmCutlas
 
 inline auto prepare_channelwise_gemm_ag_kernel(const std::pair<torch::Tensor, torch::Tensor>& a,
                                                const std::pair<torch::Tensor, torch::Tensor>& b,
-                                               const torch::Tensor& out, const Fp8GemmAGWorkspace& workspace) {
+                                               const torch::Tensor& out, const Fp8GemmAGWorkspace& workspace,
+                                               bool interleave) {
     const int m = workspace.m, rank = workspace.rank, world = workspace.world;
     const auto& config = workspace.config;
     const auto& operation = workspace.operation;
@@ -122,7 +123,8 @@ inline auto prepare_channelwise_gemm_ag_kernel(const std::pair<torch::Tensor, to
                       .launch_args = {dim3(geometry.resident_sms), dim3(geometry.warps * 32), std::get<0>(smem)},
                       .kernel_params = Native::to_underlying_arguments_rtc(native_args, state.data_ptr()),
                       .type_info = "cutlass::float_e4m3_t"};
-    typename Runtime::Args args{base, m, n, k, rank, world, geometry.padding, operation, protocol};
+    typename Runtime::Args args{base, m, n, k, rank, world, geometry.padding, operation, protocol,
+                                workspace.order.ranks, interleave};
     auto kernel = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     args.launch_args.grid_dim.x = get_gemm_comm_grid(kernel, args.launch_args, geometry.math_tiles);
     TORCH_CHECK(int(args.launch_args.grid_dim.x) > geometry.comm_ctas, "FP8 AllGather kernel cannot reside");

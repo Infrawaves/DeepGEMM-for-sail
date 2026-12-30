@@ -350,6 +350,19 @@ class _Bf16AGProjection:
                                      interleave=self.interleave, projection=True)
 
 
+class _Fp8AGProjection:
+    def __init__(self, workspace, local, n, interleave):
+        self.workspace, self.n, self.interleave = workspace, n, interleave
+        self.local_packet, self.epoch_state, self.ready_chunks = local
+
+    def __call__(self, rhs, out):
+        _check_ag_storage(self.workspace, rhs, out)
+        if rhs[0].size(0) != self.n:
+            raise ValueError("projection width differs from the prepared plan")
+        cpp._fp8_all_gather_gemm_nt(self.local_packet, rhs, out, self.workspace._context,
+                                    interleave=self.interleave, projection=True)
+
+
 class GemmAllGatherWorkspace:
     """Collective workspace for AllGather projections.
 
@@ -375,7 +388,8 @@ class GemmAllGatherWorkspace:
         self.quantize = fixed_shape is not None
         # All modes enter this collective before validation, selection or rendezvous.
         self._storage = _AGStorage(group, self.device)
-        if mode == "bf16" and self.world == 8 and backend == "auto" and not (compute_sms or tile or chunk_rows):
+        if (mode in ("bf16", "channelwise") and not self.quantize and self.world == 8
+                and backend == "auto" and not (compute_sms or tile or chunk_rows)):
             self._storage.two_stage = os.getenv("DG_AG_2STAGE", "auto")
         self._storage.check_plan(mode, backend, self.quantize, num_max_rows, k, fixed_shape,
                                  self.num_sms, compute_sms, tile, chunk_rows, init=True)
@@ -416,6 +430,16 @@ class GemmAllGatherWorkspace:
         gathered = self._context.bf16_projection_input(m, n)
         if gathered is not None:
             return _Bf16AGProjection(self, gathered, n, interleave)
+
+    def prepare_fp8_projection(self, m, n, *, interleave=False):
+        """Bind a channelwise CE projection to its local symmetric row packet.
+
+        Before each call, write the local E4M3 rows and FP32 scales and advance
+        the CE epoch on the same stream. All shapes share the packet storage.
+        """
+        local = self._context.fp8_projection_input(m, n)
+        if local is not None:
+            return _Fp8AGProjection(self, local, n, interleave)
 
     def _retire(self):
         if self._context is None:
