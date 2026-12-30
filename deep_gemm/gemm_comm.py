@@ -353,7 +353,11 @@ class _Bf16AGProjection:
 class _Fp8AGProjection:
     def __init__(self, workspace, local, n, interleave):
         self.workspace, self.n, self.interleave = workspace, n, interleave
-        self.local_packet, self.epoch_state, self.ready_chunks = local
+        self.local_packet, self.epoch_state, self.ready_chunks, packet = local
+        self.gathered_input = (
+            packet[:, :workspace.k].view(torch.float8_e4m3fn),
+            packet[:, workspace.k:workspace.k + 4].view(torch.float32),
+        )
 
     def __call__(self, rhs, out):
         _check_ag_storage(self.workspace, rhs, out)
@@ -435,7 +439,8 @@ class GemmAllGatherWorkspace:
         """Bind a channelwise CE projection to its local symmetric row packet.
 
         Before each call, write the local E4M3 rows and FP32 scales and advance
-        the CE epoch on the same stream. All shapes share the packet storage.
+        the CE epoch on the same stream. After the call, gathered_input exposes
+        rank-major (codes, scales) views until the workspace is reused.
         """
         local = self._context.fp8_projection_input(m, n)
         if local is not None:
