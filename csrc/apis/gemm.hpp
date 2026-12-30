@@ -316,7 +316,7 @@ void int8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
                   const torch::Tensor& d,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
-                  std::optional<ConfigTuple> configs = std::nullopt) {
+                  std::optional<ConfigTuple> configs = std::nullopt, int cp_size = 1) {
     const auto major_a = get_major_type_ab(a.first);
     const auto major_b = get_major_type_ab(b.first);
     check_major_type_cd(d);
@@ -333,13 +333,21 @@ void int8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT((a.second.size(0) == m) && (a.second.scalar_type() == torch::kFloat32));
     DG_HOST_ASSERT((b.second.size(0) == n) && (b.second.scalar_type() == torch::kFloat32));
-    TORCH_CHECK(a.first.is_contiguous(), "lhs must be contiguous");
+    if (!a.first.is_contiguous() || !a.second.is_contiguous() || cp_size != 1) {
+        TORCH_CHECK(is_ppu1v5_device() && a.first.scalar_type() == torch::kFloat8_e4m3fn && !c &&
+                    a.second.dim() == 2 && a.second.size(1) == 1 && a.second.stride(0) > 0 &&
+                    a.second.stride(0) <= INT_MAX && a.first.stride(1) == 1 && a.first.stride(0) >= k &&
+                    a.first.stride(0) % 16 == 0 && reinterpret_cast<uintptr_t>(a.first.data_ptr()) % 16 == 0,
+                    "strided or interleaved FP8 requires aligned K-major E4M3 rows and per-token scales");
+        TORCH_CHECK(cp_size > 0 && m % cp_size == 0 && n % 2 == 0,
+                    "interleaved FP8 requires M divisible by CP size and even N");
+    }
     TORCH_CHECK(b.first.is_contiguous(), "rhs must be contiguous");
     TORCH_CHECK(d.is_contiguous(), "out must be contiguous");
     if (early_return(m, n, k, d, c)) return;
     const auto arch_major = device_runtime->get_arch_major();
     if (arch_major == 8) {
-        int8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, configs, c.has_value());
+        int8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, configs, c.has_value(), cp_size);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -354,7 +362,10 @@ void fp8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
                  const std::optional<std::tuple<int, int>>& recipe_b,
                  const std::string& compiled_dims,
                  const bool disable_ue8m0_cast,
-                 std::optional<ConfigTuple> configs = std::nullopt) {
+                 std::optional<ConfigTuple> configs = std::nullopt, int cp_size = 1) {
+    TORCH_CHECK(cp_size == 1 || (!c && a.second.dim() == 2 && a.second.size(1) == 1 &&
+                                 b.second.dim() == 2 && b.second.size(1) == 1),
+                "CP output requires channelwise FP8 without C");
     if (c && c->dim() == 2 && c->size(0) == 1 && is_ppu1v5_device() &&
         a.first.scalar_type() == torch::kFloat8_e4m3fn && b.first.scalar_type() == torch::kFloat8_e4m3fn &&
         !c->is_set_to(d)) {
@@ -380,7 +391,7 @@ void fp8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     if ((lhs_scales.sizes() == std::vector<int64_t>{m, 1}) && (rhs_scales.sizes() == std::vector<int64_t>{n, 1})) {
         const auto arch_major = device_runtime->get_arch_major();
         if (arch_major == 8) {
-            return int8_gemm_nt(a, b, d, c, compiled_dims, configs);
+            return int8_gemm_nt(a, b, d, c, compiled_dims, configs, cp_size);
         } else {
             DG_HOST_UNREACHABLE("Unsupported architecture");
         }
@@ -2301,7 +2312,7 @@ static void register_apis(pybind11::module_& m) {
           py::arg("expected_m_for_psum_layout") = std::nullopt, py::arg("configs") = std::nullopt);
     // INT8 GEMMs
     m.def("int8_gemm_nt", &int8_gemm_nt, py::arg("a"), py::arg("b"), py::arg("d"),
-          py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
+          py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt, py::arg("cp_size") = 1);
     m.def("m_grouped_int8_gemm_nt_contiguous", &m_grouped_int8_gemm_nt_contiguous, py::arg("a"),
           py::arg("b"), py::arg("d"), py::arg("m_indices"),
           py::arg("recipe") = std::nullopt, py::arg("recipe_a") = std::nullopt, py::arg("recipe_b") = std::nullopt,
@@ -2333,7 +2344,7 @@ static void register_apis(pybind11::module_& m) {
     m.def("fp8_gemm_nt", &fp8_gemm_nt, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt,
           py::arg("recipe") = std::nullopt, py::arg("recipe_a") = std::nullopt, py::arg("recipe_b") = std::nullopt,
-          py::arg("compiled_dims") = "nk", py::arg("disable_ue8m0_cast") = false, py::arg("configs") = std::nullopt);
+          py::arg("compiled_dims") = "nk", py::arg("disable_ue8m0_cast") = false, py::arg("configs") = std::nullopt, py::arg("cp_size") = 1);
     m.def("fp8_gemm_nn", &fp8_gemm_nn, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt,
           py::arg("recipe") = std::nullopt, py::arg("recipe_a") = std::nullopt, py::arg("recipe_b") = std::nullopt,

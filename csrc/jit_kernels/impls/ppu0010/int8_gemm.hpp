@@ -109,6 +109,7 @@ public:
         LaunchArgs launch_args;
         GemmKernelParams kernel_params;
         std::string type_info;
+        int scale_row_stride = 1, cp_size = 1;
     };
 
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
@@ -145,7 +146,7 @@ public:
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, info.kernel_name, needs_fp8_promotion(args),
-                               info.kernel_strategy);
+                               info.kernel_strategy, args.scale_row_stride, args.cp_size);
     }
 
     struct Components {
@@ -159,6 +160,7 @@ public:
         std::string header = "deep_gemm/impls/ppu0015_int8_densegemm_cutlass3.cuh";
         std::string kernel = "cutlass::gemm::kernel::DenseGemmKernel", kernel_arguments, declarations;
         std::string dispatch = "cutlass::gemm::MainloopPPUAiuA8W8", dispatch_arguments;
+        std::string epilogue;
         std::string min_blocks = "GemmOcc::kMinBlocksPerMultiprocessor";
     };
 
@@ -291,7 +293,8 @@ __global__ void {10}(
                            args.launch_info.kernel_name, hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu,
                            hw.total_vreg_per_cu, source.header, source.declarations, source.kernel,
                            source.kernel_arguments, source.dispatch, source.dispatch_arguments, source.min_blocks,
-                           Kernel::extra_header, Kernel::mainloop, Kernel::epilogue, sizeof(EpilogueArgs));
+                           Kernel::extra_header, Kernel::mainloop,
+                           source.epilogue.empty() ? Kernel::epilogue : source.epilogue, sizeof(EpilogueArgs));
     }
 
     template <class Kernel = Components>
@@ -299,15 +302,28 @@ __global__ void {10}(
         SourceConfig source;
         // Standalone long-dot accuracy correction, independent of communication.
         if constexpr (std::is_same_v<Kernel, Components>) {
-            if (needs_fp8_promotion(args)) {
+            if (needs_fp8_promotion(args) || args.scale_row_stride != 1) {
                 source.header = "deep_gemm/impls/ppu0015_fp8_channelwise_mainloop.cuh";
                 source.dispatch = "cutlass::gemm::Fp8ChannelwiseMainloop";
+                if (args.scale_row_stride != 1) {
+                    source.declarations = fmt::format(R"(
+struct StridedScalePolicy : cutlass::gemm::Fp8ChannelwisePolicy {{
+    static constexpr int ScaleRowStride = {};
+}};
+)", args.scale_row_stride);
+                    source.dispatch_arguments = fmt::format(", cutlass::gemm::Fp8Promotion<{}>, StridedScalePolicy",
+                                                            needs_fp8_promotion(args));
+                }
             } else if (args.launch_info.kernel_strategy == "PrefetchTail4")
                 source.kernel = "cutlass::gemm::kernel::DenseTailKernel4";
             else if (args.launch_info.kernel_strategy == "PrefetchTail2")
                 source.kernel = "cutlass::gemm::kernel::DenseTailKernel2";
             else if (args.launch_info.kernel_strategy == "PrefetchTail1")
                 source.kernel = "cutlass::gemm::kernel::DenseTailKernel1";
+            if (args.cp_size > 1) {
+                source.header = "deep_gemm/impls/ppu0015_fp8_channelwise_mainloop.cuh";
+                source.epilogue = fmt::format("cutlass::gemm::Fp8InterleavedEpilogue<{}, CollectiveEpilogue>", args.cp_size);
+            }
         }
         return generate_base_impl<Kernel>(args, source);
     }
@@ -775,7 +791,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
                                        const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                        const torch::Tensor& out, int m, int n, int k,
                                        const WorkConfigTuple& selected_config, Launch launch = nullptr,
-                                       bool allow_prefetch = false) {
+                                       bool allow_prefetch = false, int cp_size = 1) {
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
     auto SMSIZE = std::get<0>(smem_config);
     // std::cout << "num_sms_new is " << num_sms_new << " block_m is " << block_m << " block_n is " << block_n << "
@@ -786,7 +802,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
     using StrideB = cute::Stride<int64_t, cute::Int<1>, int64_t>;
 
     static constexpr bool kEnableMultistageOnN = false;
-    auto stride_A = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, k, 1));
+    auto stride_A = cute::make_stride(lhs.stride(0), cute::Int<1>{}, m * lhs.stride(0));
     auto stride_B = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, k, 1));
     auto stride_D = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, n, 1));
 
@@ -854,13 +870,15 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
             .launch_args = {grid, block, SMSIZE},
             .kernel_params = params,
             .type_info = type_info,
+            .scale_row_stride = lhs_scales.is_contiguous() ? 1 : int(lhs_scales.stride(0)),
+            .cp_size = cp_size,
         };
         if constexpr (!std::is_same_v<Launch, std::nullptr_t>)
             return launch(args);
 
         // Preserve automatic tile selection. Only split an underfilled last
         // wave, or prefetch when a full CTA has another tile to consume.
-        if (allow_prefetch && !PPU0015_DenseINT8GemmCutlass3Runtime::needs_fp8_promotion(args) &&
+        if (allow_prefetch && args.scale_row_stride == 1 && !PPU0015_DenseINT8GemmCutlass3Runtime::needs_fp8_promotion(args) &&
             m >= 192 && k >= 512 && block_m == 256 && block_n == 256 && block_k == 128 &&
             warp_m == 64 && warp_n == 64 && warp_k == 128 && num_stages == 4 &&
             n % block_n == 0 && num_sms_new > 0) {
@@ -969,7 +987,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
                                      const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                      const torch::Tensor& out, const int& m, const int& n, const int& k,
                                      std::optional<ConfigTuple> configs = std::nullopt,
-                                     bool has_c = false) {
+                                     bool has_c = false, int cp_size = 1) {
     TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
     if (m == 0) {
         return;
@@ -982,19 +1000,19 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         lhs.scalar_type() == torch::kFloat8_e4m3fn &&
         (configs.has_value() || !deep_gemm_lut::get_runtime_config(
             m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value());
-    if (allow_prefetch && !configs.has_value() &&
+    if (allow_prefetch && cp_size == 1 && !configs.has_value() &&
         try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
         return;
     }
 
     const auto config = a8w8_config(lhs, m, n, k, num_sms, configs);
-    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config, nullptr, allow_prefetch);
+    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config, nullptr, allow_prefetch, cp_size);
 }
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
                       const torch::Tensor& rhs_scales, const torch::Tensor& out, const int& m, const int& n,
                       const int& k, std::optional<ConfigTuple> configs = std::nullopt,
-                      bool has_c = false) {
-    gemm_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, configs, has_c);
+                      bool has_c = false, int cp_size = 1) {
+    gemm_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, configs, has_c, cp_size);
 }
 } // namespace deep_gemm
