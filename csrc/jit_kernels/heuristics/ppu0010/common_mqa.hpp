@@ -692,7 +692,7 @@ static MqaLogitsConfig get_h8_mqa_logits_config(int seq_len_q, int seq_len_k,
 // The public API validates AVG head counts and FP4 packed head_dim == 64.
 // Reuse the host's scale mode; no duplicate AVG/scale/dimension flags are needed.
 static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_q, int seq_len_k,
-                                       int num_heads, torch::ScalarType logits_dtype,
+                                       int num_heads, int head_dim, torch::ScalarType logits_dtype,
                                        bool is_fp4, int num_sms, bool is_compressed,
                                        QScaleMode scale_mode, int max_seqlen_k) {
     DG_HOST_ASSERT(num_sms > 0);
@@ -715,6 +715,17 @@ static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_
 
     if (qk_dtype == torch::kFloat8_e4m3fn and not is_fp4 and num_heads == 8)
         return get_h8_mqa_logits_config(seq_len_q, seq_len_k, num_sms, max_seqlen_k);
+
+    // Long FP8 windows amortize the wider tile. Reuse each KV load across
+    // eight queries and split the columns to balance ragged Q tiles.
+    if (qk_dtype == torch::kFloat8_e4m3fn and num_heads == 32 and head_dim == 128 and
+        logits_dtype == torch::kFloat32 and not is_compressed and seq_len_k >= 32768 and
+        get_ppu_arch() == AC_PPU0015) {
+        MqaLogitsConfig config{8, 256, 256, 32, 128, 1, 4};
+        config.schedule = MqaLogitsSchedule::QKVGrid;
+        config.kv_partitions = ceil_div(seq_len_k, config.block_kv);
+        return config;
+    }
 
     MqaLogitsConfig config{};
     config.m_block_group = logits_dtype == torch::kBFloat16 ? 1 : 0;

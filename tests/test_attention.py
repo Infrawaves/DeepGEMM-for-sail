@@ -168,6 +168,8 @@ def test_mqa_logits_loop():
         cases.extend([
             'MqaLogits,data_type:fp8,seq_len_q:1,seq_len_kv:389,num_heads:8,head_dim:64',
             'MqaLogits,data_type:fp8,seq_len_q:5,seq_len_kv:389,num_heads:8,head_dim:128,compressed_logits:1',
+            # Split KV columns with partial Q and KV tiles.
+            'MqaLogits,data_type:fp8,seq_len_q:37,seq_len_kv:32769,num_heads:32,head_dim:128',
         ])
     for case in cases:
         if is_ppu1v5_device() and 'data_type:int8' in case:

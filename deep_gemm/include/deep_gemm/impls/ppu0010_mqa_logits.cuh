@@ -652,7 +652,7 @@ public:
             first_full = deep_gemm::math::ceil_div(common_start - kv_start, static_cast<uint32_t>(BLOCK_KV));
             last_full = (max(common_end, kv_start) - kv_start) / BLOCK_KV;
         }
-        if constexpr (kIsFP8H8) {
+        if constexpr (kIsFP8H8 || (kNumHeads == 32 && BLOCK_Q == 8)) {
             // Split independent output columns. Each complete dot product
             // and head reduction stays within one CTA, without a merge kernel.
             if (gridDim.y > 1) {
