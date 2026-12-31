@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cutlass/fast_math.h>
 #include <deep_gemm/gemm_comm/all_gather.cuh>
 #include <deep_gemm/gemm_comm/reduce_scatter.cuh>
 
@@ -518,6 +519,8 @@ struct AgGemmParams {
     const int64_t *state;
     int rank;
     uint32_t rank_order = 0;
+    cutlass::FastDivmod shard_rows;
+    int whole_tiles = 0;
 };
 
 struct Bf16AgWaveLayout {
@@ -1145,57 +1148,33 @@ template <class Native> struct AllGatherMath : Native {
     using WarpKReduce = GemmCommWarpKReduce<Native>;
 };
 
-template <int M, int World, int BM, int ChunkRows>
-struct Bf16AgTileRows {
-    static constexpr int LM = M / World;
-
-    static __device__ __forceinline__ int swizzle_m(int row, int rank) {
-        if constexpr (LM % BM == 0) {
-            constexpr int LT = LM / BM, RequestedCT = ChunkRows / BM > 0 ? ChunkRows / BM : 1;
-            constexpr int CT = RequestedCT < LT ? RequestedCT : LT;
-            if constexpr (LT % CT == 0) {
-                if (row < LT)
-                    return rank * LT + row;
-                const int u = row - LT, chunk = u / ((World - 1) * CT), within = u % ((World - 1) * CT);
-                return ((rank + 1 + within / CT) % World) * LT + chunk * CT + within % CT;
-            }
-            return (row + rank * LT) % (World * LT);
-        }
-        return row;
-    }
-
-    static __device__ __forceinline__ void wait(const int* flags, int capacity, int ready_epoch, int row, int rank) {
-        const int last = min(row + BM, M);
-        for (int source = row / LM; source <= (last - 1) / LM; ++source) {
-            if (source == rank)
-                continue;
-            const int begin = max(row - source * LM, 0) / ChunkRows;
-            const int end = (min(last - source * LM, LM) - 1) / ChunkRows;
-            for (int chunk = begin; chunk <= end; ++chunk)
-                ag_wait<100>(flags + (source * capacity + chunk) * 32, ready_epoch);
-        }
-    }
-};
-
 struct TwoStageAgSchedule {
     // Within a group visit the same chunk of each owner before advancing M.
-    template <int Owners, int Tiles, int Window>
-    static __device__ __forceinline__ int window(int v, int first, AgTwoStageOrder order) {
+    template <int Owners, int Window>
+    static __device__ __forceinline__ int window(int v, int first, AgTwoStageOrder order, int tiles, int& owner) {
         const int base = v / (Owners * Window) * Window;
-        const int width = min(Window, Tiles - base);
+        const int width = Window == 1 ? 1 : min(Window, tiles - base);
         const int offset = v - base * Owners;
-        return order[first + offset / width] * Tiles + base + offset % width;
+        owner = order[first + offset / width];
+        return base + offset % width;
+    }
+
+    template <int Window>
+    static __device__ __forceinline__ int peer_tile(int v, uint32_t ranks, int tiles, int& owner) {
+        constexpr int G = AgTwoStageOrder::Group;
+        const AgTwoStageOrder order{ranks};
+        if (v < G * tiles) return window<G, Window>(v, 1, order, tiles, owner);
+        return window<G - 1, Window>(v - G * tiles, G + 1, order, tiles, owner);
     }
 
     template <int LM, int BM, int ChunkRows>
     static __device__ __forceinline__ int row(int tile, uint32_t ranks) {
         static_assert(LM % BM == 0 && ChunkRows % BM == 0);
-        constexpr int T = LM / BM, U = ChunkRows / BM, G = AgTwoStageOrder::Group;
-        const AgTwoStageOrder order{ranks};
-        if (tile < T) return order[0] * LM + tile * BM;
-        tile -= T;
-        if (tile < G * T) return window<G, T, U>(tile, 1, order) * BM;
-        return window<G - 1, T, U>(tile - G * T, G + 1, order) * BM;
+        constexpr int T = LM / BM;
+        if (tile < T) return AgTwoStageOrder{ranks}[0] * LM + tile * BM;
+        int owner;
+        const int offset = peer_tile<ChunkRows / BM>(tile - T, ranks, T, owner);
+        return owner * LM + offset * BM;
     }
 
     template <class Kernel, int K>
@@ -1246,18 +1225,18 @@ struct TwoStageAgSchedule {
 
 // The symmetric input packs the live rows. A tile crossing an owner boundary
 // needs every touched chunk. Keep the dense kernel's global M-tail predicates.
-template <int M, int World, int BM, int BN, int ChunkRows, bool TwoStage, bool WaitOnFetch = false>
+template <int World, int BM, int BN, int ChunkRows, bool TwoStage, bool WaitOnFetch = false>
 struct Bf16AgScheduler : DenseGemmScheduler<BM, BN> {
     using Base = DenseGemmScheduler<BM, BN>;
-    using TileRows = Bf16AgTileRows<M, World, BM, ChunkRows>;
-    static constexpr int LM = M / World;
     int rank;
     uint32_t order;
+    cutlass::FastDivmod shard_rows;
+    int tiles;
     const int* flags;
     int capacity;
 
     __device__ Bf16AgScheduler(const DenseGemmTileSchedulerParams& params, const AgGemmParams& p)
-        : Base(params), rank(p.rank), order(p.rank_order) {
+        : Base(params), rank(p.rank), order(p.rank_order), shard_rows(p.shard_rows), tiles(p.whole_tiles) {
         if constexpr (WaitOnFetch) {
             auto peers = reinterpret_cast<const int64_t*>(p.state[1]);
             flags = reinterpret_cast<const int*>(peers[rank]);
@@ -1265,90 +1244,72 @@ struct Bf16AgScheduler : DenseGemmScheduler<BM, BN> {
         }
     }
 
-    static __device__ __forceinline__ void wait_tile(const int* flags, int capacity, int row, int rank) {
-        if constexpr (LM % BM == 0 && ChunkRows % BM == 0) {
-            if (row / LM != rank)
-                ag_wait<100>(flags + (row / LM * capacity + row % LM / ChunkRows) * 32, 1);
-        } else if constexpr (ChunkRows == BM) {
-            // Intersect [row, row + BM) with each live shard. A shard can
-            // contribute at most two adjacent chunks. Keep the polls unrolled.
-            const int last = min(row + BM, M) - 1;
-            #pragma unroll
-            for (int i = 0; i <= (BM + LM - 1) / LM && i < World; ++i) {
-                const int src = row / LM + i;
-                if (src != rank && src <= last / LM) {
-                    const int first_chunk = max(row - src * LM, 0) / BM;
-                    const int last_chunk = min(last - src * LM, LM - 1) / BM;
-                    const int* ready = flags + (src * capacity + first_chunk) * 32;
-                    ag_wait<100>(ready, 1);
-                    if (last_chunk != first_chunk) ag_wait<100>(ready + 32, 1);
+    static __device__ __forceinline__ void wait_tile(const int* flags, int capacity, int row, int rank,
+                                                     const cutlass::FastDivmod& shard_rows) {
+        const int lm = shard_rows.divisor;
+        int first;
+        int src = shard_rows.divmod(first, row);
+        // A tile can span several short shards. Only the first shard can
+        // start mid-chunk; the last tile stops at the actual end of M.
+        int remaining = min(BM, lm * World - row);
+        while (remaining > 0) {
+            const int count = min(remaining, lm - first);
+            if (src != rank) {
+                const int begin = first / ChunkRows;
+                const int end = (first + count - 1) / ChunkRows;
+                const int* ready = flags + (src * capacity + begin) * 32;
+                ag_wait<100>(ready, 1);
+                if constexpr (ChunkRows >= BM) {
+                    if (begin != end) ag_wait<100>(ready + 32, 1);
+                } else {
+                    for (int i = 1; i <= end - begin; ++i) ag_wait<100>(ready + i * 32, 1);
                 }
             }
-        } else {
-            TileRows::wait(flags, capacity, 1, row, rank);
+            remaining -= count;
+            first = 0;
+            ++src;
         }
-    }
-
-    // Keep the largest common run of complete tiles inside each owner's
-    // live shard. There may be fewer than floor(LM / BM) when the shard
-    // starts between two grid rows. No padding is added to A or D.
-    static constexpr int whole_tiles() {
-        int count = LM / BM;
-        for (int src = 0; src < World; ++src) {
-            const int first = (src * LM + BM - 1) / BM;
-            const int size = (src + 1) * LM / BM - first;
-            if (size < count) count = size;
-        }
-        return count > 0 ? count : 0;
     }
 
     __device__ __forceinline__ void tile_at(uint32_t rows, int idx, uint32_t& mb, uint32_t& nb) {
-        constexpr int T = whole_tiles();
-        if constexpr (T == 0) {
-            Base::get_swizzled_block_idx(rows, idx, mb, nb);
-        } else {
-            const int local_work = T * this->num_n_blocks;
-            if constexpr (LM % BM != 0) {
-                if (idx >= World * local_work) {
-                    // Enumerate the complement in global row order, skipping
-                    // each run already assigned above. The last M tail stays last.
-                    Base::get_swizzled_block_idx(rows - World * T, idx - World * local_work, mb, nb);
-                    #pragma unroll
-                    for (int src = 0; src < World; ++src)
-                        if (mb >= (src * LM + BM - 1) / BM) mb += T;
-                    return;
-                }
-            }
-            if (idx < local_work) {
-                Base::get_swizzled_block_idx(T, idx, mb, nb);
-                mb += rank * T;
-            } else {
-                Base::get_swizzled_block_idx((World - 1) * T, idx - local_work, mb, nb);
-                mb += T;
-                if constexpr (TwoStage)
-                    mb = TwoStageAgSchedule::row<T * BM, BM, ChunkRows>(mb, order) / BM;
-                else
-                    mb = Bf16AgTileRows<T * BM * World, World, BM, ChunkRows>::swizzle_m(mb, rank);
-            }
-            if constexpr (LM % BM != 0)
-                mb = ((mb / T) * LM + BM - 1) / BM + mb % T;
+        const int lm = shard_rows.divisor;
+        const int local_work = tiles * this->num_n_blocks;
+        if (idx >= World * local_work) {
+            // Walk the complement in global order, skipping the whole runs.
+            // This also covers shards too small to have any complete tiles.
+            Base::get_swizzled_block_idx(rows - World * tiles, idx - World * local_work, mb, nb);
+            #pragma unroll
+            for (int src = 0; src < World; ++src)
+                if (mb >= (src * lm + BM - 1) / BM) mb += tiles;
+            return;
         }
+
+        int owner = rank;
+        if (idx < local_work) {
+            Base::get_swizzled_block_idx(tiles, idx, mb, nb);
+        } else {
+            Base::get_swizzled_block_idx((World - 1) * tiles, idx - local_work, mb, nb);
+            if constexpr (TwoStage) {
+                static_assert(ChunkRows % BM == 0);
+                mb = TwoStageAgSchedule::peer_tile<ChunkRows / BM>(mb, order, tiles, owner);
+            } else {
+                constexpr int CT = ChunkRows / BM > 0 ? ChunkRows / BM : 1;
+                const int width = tiles % CT == 0 ? CT : tiles;
+                const int chunk = mb / ((World - 1) * width);
+                const int within = mb % ((World - 1) * width);
+                owner = (rank + 1 + within / width) % World;
+                mb = chunk * width + within % width;
+            }
+        }
+        mb += (owner * lm + BM - 1) / BM;
     }
 
     __device__ __forceinline__ void get_swizzled_block_idx(
             uint32_t rows, int idx, uint32_t& mb, uint32_t& nb) {
         tile_at(rows, idx, mb, nb);
-        // CuteFree may issue the prologue immediately after fetch. Buffered
-        // waits in load_a instead, just before the next tile's first AIU load.
+        // CuteFree waits on fetch; Buffered waits just before the first AIU load.
         if constexpr (WaitOnFetch) {
-            if constexpr (LM % BM == 0 && ChunkRows == BM) {
-                constexpr int tiles = LM / BM;
-                const uint32_t src = mb / tiles;
-                if (threadIdx.x < 32 && src != rank)
-                    ag_wait<100>(flags + (src * capacity + mb % tiles) * 32, 1);
-            } else if (threadIdx.x < 32) {
-                wait_tile(flags, capacity, mb * BM, rank);
-            }
+            if (threadIdx.x < 32) wait_tile(flags, capacity, mb * BM, rank, shard_rows);
         }
     }
 
@@ -1360,7 +1321,7 @@ struct Bf16AgScheduler : DenseGemmScheduler<BM, BN> {
     }
 };
 
-template <int M, int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages,
+template <int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages,
           int World, int ChunkRows, bool TwoStage, bool Interleave, bool Overlap, int BCache, bool NonPersistent, bool BMajorN>
 struct DenseBf16AgGemm {
     using Element = cutlass::bfloat16_t;
@@ -1368,65 +1329,69 @@ struct DenseBf16AgGemm {
     using Kernel = BF16GemmCuteFreeKernel<BM, BN, BK, WM, WN, WK, Stages, true, Overlap,
                                          N % BN == 0, true, Tag, Element, BCache, NonPersistent,
                                          false, false, false, BMajorN, Interleave ? World : 1>;
-    using Scheduler = Bf16AgScheduler<M, World, BM, BN, ChunkRows, TwoStage, true>;
+    using Scheduler = Bf16AgScheduler<World, BM, BN, ChunkRows, TwoStage, true>;
     static constexpr int MaxThreadsPerBlock = Kernel::MaxThreadsPerBlock;
     static constexpr int MinBlocksPerMultiprocessor = Kernel::MinBlocksPerMultiprocessor;
 
     __device__ void operator()(const AgGemmParams& p, char* smem) {
+        const uint32_t m = p.shard_rows.divisor * World;
         auto peers = reinterpret_cast<const int64_t*>(p.state[0]);
         typename Kernel::Params params{reinterpret_cast<const Element*>(peers[p.rank]),
                                        static_cast<const Element*>(p.weight), static_cast<Element*>(p.output),
-                                       M, N, K, K, BMajorN ? N : K, N, {M, N, K, nullptr}};
+                                       int(m), N, K, K, BMajorN ? N : K, N, {m, N, K, nullptr}};
         Scheduler scheduler(params.scheduler, p);
         Kernel::run(params, smem, nullptr, scheduler);
     }
 };
 
-template <int M, int N_, int K_, int Stages, int World, int ChunkRows, bool TwoStage, bool Interleave = false>
+template <int N_, int K_, int Stages, int World, int ChunkRows, bool TwoStage, bool Interleave, bool AlignedShards>
 struct BufferedBf16AgGemm {
     static constexpr int N = N_, K = K_;
     using Element = cutlass::bfloat16_t;
-    static constexpr int LM = M / World;
     static constexpr int BM = BufferedBf16Kernel<N, K, Stages>::Base::G2SAtomA::kCubeH;
     static constexpr int BN = BufferedBf16Kernel<N, K, Stages>::Base::G2SAtomB::kCubeH;
 
-    using Scheduler = Bf16AgScheduler<M, World, BM, BN, ChunkRows, TwoStage>;
+    using Scheduler = Bf16AgScheduler<World, BM, BN, ChunkRows, TwoStage>;
 
     struct Input {
         const Element *local, *gathered, *ptr_B;
         const int* flags;
         int rank, capacity;
+        cutlass::FastDivmod shard_rows;
         static constexpr int N = N_, K = K_, ldb = K_;
 
         template <class G2S, bool Prefix>
         __device__ __forceinline__ void load_a(Element* dst, int row, int k) const {
             // The first AIU load may be in the preceding tile's K loop.
-            const bool own = LM % BM == 0 && row / LM == rank;
+            const int lm = shard_rows.divisor;
+            const int local_row = row - rank * lm;
+            const bool own = lm % BM == 0 && unsigned(local_row) < unsigned(lm);
             if constexpr (Prefix) {
-                if (k == 0) Scheduler::wait_tile(flags, capacity, row, rank);
+                if (k == 0) Scheduler::wait_tile(flags, capacity, row, rank, shard_rows);
             }
             // The local slice is already in gathered for cross-owner tiles.
-            G2S::load(dst, own ? local : gathered, own ? LM : M, K, own ? row % LM : row, k);
+            G2S::load(dst, own ? local : gathered, own ? lm : lm * World, K, own ? local_row : row, k);
         }
     };
 
     template <int WarpM, bool DoubleBuffered>
     using Store = BufferedBf16Store<WarpM, DoubleBuffered, Interleave ? World : 1,
-                                    Interleave && LM % WarpM == 0>;
+                                    AlignedShards && WarpM == 64>;
     using Kernel = BufferedBf16Kernel<N, K, Stages, Store, Input>;
     static constexpr int MaxThreadsPerBlock = Kernel::MaxThreadsPerBlock;
     static constexpr int MinBlocksPerMultiprocessor = Kernel::MinBlocksPerMultiprocessor;
 
     __device__ void operator()(const AgGemmParams& p, char* smem) {
+        const uint32_t m = p.shard_rows.divisor * World;
         auto peers = reinterpret_cast<const int64_t*>(p.state[0]);
         auto flag_peers = reinterpret_cast<const int64_t*>(p.state[1]);
         auto gathered = reinterpret_cast<const Element*>(peers[p.rank]);
         auto weight = static_cast<const Element*>(p.weight);
         typename Kernel::Params params{gathered, weight, static_cast<Element*>(p.output),
-                                       M, N, K, K, K, N, {M, N, K, nullptr}};
+                                       int(m), N, K, K, K, N, {m, N, K, nullptr}};
         Scheduler scheduler(params.scheduler, p);
         Input input{static_cast<const Element*>(p.input), gathered, weight,
-                    reinterpret_cast<const int*>(flag_peers[p.rank]), p.rank, int(p.state[4])};
+                    reinterpret_cast<const int*>(flag_peers[p.rank]), p.rank, int(p.state[4]), p.shard_rows};
         Kernel::run(params, smem, nullptr, scheduler, input);
     }
 };
