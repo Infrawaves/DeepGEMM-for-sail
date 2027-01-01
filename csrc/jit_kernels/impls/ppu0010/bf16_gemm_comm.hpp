@@ -156,14 +156,14 @@ class Bf16GemmAGDenseRuntime final : public LaunchRuntime<Bf16GemmAGDenseRuntime
         LaunchArgs launch_args;
         AgGemmParams kernel_params;
         GemmCommTileConfig config;
-        int m, n, k, wk, world, chunk_rows;
-        bool b_n_major, interleave;
+        int n, k, wk, world, chunk_rows;
+        bool b_n_major, interleave, aligned_shards;
         DenseBf16Schedule schedule;
     };
     static constexpr const char* name = "ppu0015_ce_all_gather_gemm_cute_free";
 
     static auto compile_key(const Args& a) {
-        return std::make_tuple(a.config, a.m, a.n, a.k, a.wk, a.world, a.chunk_rows, a.b_n_major,
+        return std::make_tuple(a.config, a.n, a.k, a.wk, a.world, a.chunk_rows, a.b_n_major,
                                a.kernel_params.rank_order != 0, a.interleave, a.schedule.overlap_on,
                                a.schedule.memory_policy.b_cache_policy, a.schedule.memory_policy.nonpersistent);
     }
@@ -171,14 +171,14 @@ class Bf16GemmAGDenseRuntime final : public LaunchRuntime<Bf16GemmAGDenseRuntime
         const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = a.config;
         return fmt::format(R"(
 #include <deep_gemm/gemm_comm/bf16_gemm_comm.cuh>
-using Kernel = deep_gemm::gemm_comm::DenseBf16AgGemm<{}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+using Kernel = deep_gemm::gemm_comm::DenseBf16AgGemm<{}, {}, {}, {}, {}, {}, {}, {}, {},
                                                     {}, {}, {}, {}, {}, {}, {}, {}>;
 extern "C" __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 void {}(deep_gemm::gemm_comm::AgGemmParams p) {{
     extern __shared__ char smem[];
     Kernel{{}}(p, smem);
 }}
-)", a.m, a.n, a.k, bm, bn, bk, wm, wn, a.wk, stages, a.world, a.chunk_rows,
+)", a.n, a.k, bm, bn, bk, wm, wn, a.wk, stages, a.world, a.chunk_rows,
             a.kernel_params.rank_order != 0, a.interleave, a.schedule.overlap_on,
             a.schedule.memory_policy.b_cache_policy, a.schedule.memory_policy.nonpersistent, a.b_n_major, name);
     }
@@ -193,8 +193,8 @@ class Bf16GemmAGBufferedRuntime final : public LaunchRuntime<Bf16GemmAGBufferedR
     static constexpr const char* name = "ppu0015_ce_all_gather_gemm_buffered_output";
 
     static auto compile_key(const Args& a) {
-        return std::make_tuple(a.m, a.n, a.k, std::get<6>(a.config), a.world, a.chunk_rows,
-                               a.kernel_params.rank_order != 0, a.interleave);
+        return std::make_tuple(a.n, a.k, std::get<6>(a.config), a.world, a.chunk_rows,
+                               a.kernel_params.rank_order != 0, a.interleave, a.aligned_shards);
     }
     static std::string generate_impl(const Args& a) {
         return fmt::format(R"(
@@ -205,8 +205,8 @@ void {}(deep_gemm::gemm_comm::AgGemmParams p) {{
     extern __shared__ char smem[];
     Kernel{{}}(p, smem);
 }}
-)", a.m, a.n, a.k, std::get<6>(a.config), a.world, a.chunk_rows,
-            a.kernel_params.rank_order ? "true" : "false", a.interleave, name);
+)", a.n, a.k, std::get<6>(a.config), a.world, a.chunk_rows,
+            a.kernel_params.rank_order != 0, a.interleave, a.aligned_shards, name);
     }
 };
 
@@ -306,10 +306,20 @@ inline auto prepare_bf16_gemm_ag_kernel(const torch::Tensor& input, const torch:
     const int threads = (bm / wm) * (bn / wn) * (bk / wk) * 32;
     TORCH_CHECK(threads > 0 && threads <= device_runtime->get_prop()->maxThreadsPerBlock,
                 "AllGather GEMM tile exceeds thread capacity");
+    // Only complete tiles can be scheduled owner-first. A shard may start
+    // between two tile boundaries, so use the common run across all owners.
+    const int rows = m / world;
+    int whole_tiles = rows / bm;
+    for (int src = 0; src < world && whole_tiles; ++src) {
+        const int first = ceil_div(src * rows, bm);
+        whole_tiles = std::min(whole_tiles, (src + 1) * rows / bm - first);
+    }
     Bf16GemmAGDenseRuntime::Args a{
         {dim3(sms), dim3(threads), std::get<0>(smem)},
-        {input.data_ptr(), weight.data_ptr(), out.data_ptr(), state.data_ptr<int64_t>(), rank, order.ranks},
-        config, m, n, k, wk, world, plan.chunk_rows, b_n_major, interleave, schedule};
+        {input.data_ptr(), weight.data_ptr(), out.data_ptr(), state.data_ptr<int64_t>(), rank, order.ranks,
+         cutlass::FastDivmod(rows), whole_tiles},
+        config, n, k, wk, world, plan.chunk_rows, b_n_major, interleave,
+        buffered && interleave && rows % wm == 0, schedule};
     std::shared_ptr<KernelRuntime> kernel;
     if (buffered) {
         kernel = compiler->build_cached<Bf16GemmAGBufferedRuntime>(Bf16GemmAGBufferedRuntime::name, a);
