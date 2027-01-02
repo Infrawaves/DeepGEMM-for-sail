@@ -289,7 +289,7 @@ static torch::Tensor mqa_logits(const torch::Tensor& q, const torch::Tensor& k, 
     }
 
     const auto config = deep_gemm_mqa_common::get_best_configs(
-        q.scalar_type(), seq_len_q, seq_len_k, num_heads, logits_dtype,
+        q.scalar_type(), seq_len_q, seq_len_k, num_heads, head_dim, logits_dtype,
         is_fp4, get_num_sms(), is_compressed, scale_mode, max_seqlen_k);
 
     const int aligned_seq_len = align(seq_len_q, config.block_q);
