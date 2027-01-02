@@ -220,13 +220,15 @@ void float_epilogue_reduce_weights(const AccTensor& accum, int m,
     #pragma unroll
     for (uint32_t n = 0; n < cute::size<2>(accum); ++n) {
 #if __HGGC_ARCH__ == 150
+        // Alternate the two independent rows so adjacent FMAs reuse the same
+        // head weight. The accumulation order within each row is unchanged.
         v_0 += transform(0, n);
-        v_0 += transform(1, n);
         v_1 += transform(2, n);
+        v_0 += transform(1, n);
         v_1 += transform(3, n);
         v_0 += transform(4, n);
-        v_0 += transform(5, n);
         v_1 += transform(6, n);
+        v_0 += transform(5, n);
         v_1 += transform(7, n);
 #else
         v_0 += transform(0, n);

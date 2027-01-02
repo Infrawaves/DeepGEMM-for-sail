@@ -273,6 +273,12 @@ public:
 
     // Block scheduler
     uint32_t block_q_idx = blockIdx.x;
+    if constexpr (kPairedFP8) {
+        // Launch long causal rows first. Reverse the sweep on alternate KV
+        // partitions so the longest rows don't all land at a wave boundary.
+        if ((blockIdx.y & 1) == 0)
+            block_q_idx = num_q_blocks - 1 - block_q_idx;
+    }
     uint32_t q_iter_idx = 0;
     // Per-token KV range arrays for compressed logits mode (dead code when kIsCompressedLogits=false)
     uint32_t seq_k_start[BLOCK_Q], seq_k_end[BLOCK_Q];
@@ -753,18 +759,42 @@ public:
                     print("error error error, kv_stage_idx < 0, value =  ", kv_stage_idx);
                 }
             }
-            // load V to vreg
             Tensor tCsA_p = tCsA(_,_,_,kv_stage_idx);
-            copy(smem_tiled_copy_A, tCsA_p, tCrA_copy_view);
-
-            // compute
-            cute::gemm(tiled_mma, accum, tCrA, tCrB, accum);
+            if constexpr (kPairedFP8) {
+                // Q stays in registers. Fetch the next K fragment while the
+                // current fragment is reused across both queries.
+                constexpr int kSteps = size<2>(tCrA);
+                CUTE_STATIC_ASSERT_V(size<2>(tCrA_copy_view) == size<2>(tCrA));
+                copy(smem_tiled_copy_A, tCsA_p(_,_,0), tCrA_copy_view(_,_,0));
+                #pragma unroll
+                for (int k = 0; k < kSteps; ++k) {
+                    if (k + 1 < kSteps)
+                        copy(smem_tiled_copy_A, tCsA_p(_,_,k + 1), tCrA_copy_view(_,_,k + 1));
+                    // Keep the initial pair of loads ahead of the first MMA.
+                    if (k == 0) __ppu_sched_bound();
+                    #pragma unroll
+                    for (int m = 0; m < MmaIterM{}; ++m) {
+                        #pragma unroll
+                        for (int n = 0; n < MmaIterN{}; ++n)
+                            cute::gemm(tiled_mma, tCrA(_,m,k), tCrB(_,n,k), accum(_,m,n));
+                    }
+                }
+            } else {
+                copy(smem_tiled_copy_A, tCsA_p, tCrA_copy_view);
+                cute::gemm(tiled_mma, accum, tCrA, tCrB, accum);
+            }
 
             // load scale from tsm to vreg before warp_interleave_arrive
             load_kv_scale_s2r(kv_stage_idx);
 
             if constexpr (kPairedFP8) {
                 if (kv_block_idx > 0) store_pending(block_q_idx, kv_start, kv_block_idx - 1);
+                // Start the first score fragment's ReLU before handing off to
+                // the other warp group. HGCC folds the matching epilogue max.
+                auto first = accum(_,0,_);
+                #pragma unroll
+                for (int i = 0; i < size(first); ++i)
+                    first(i) = fmaxf(first(i), 0.0f);
             }
             deep_gemm::warp_interleave_arrive<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
 
