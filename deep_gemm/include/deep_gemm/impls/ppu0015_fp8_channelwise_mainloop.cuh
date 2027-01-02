@@ -35,7 +35,7 @@ struct Fp8ChannelwiseMainloop : MainloopPPUAiuA8W8<Stages_, Schedule_, DenseS2Op
 
 // A tile spanning CP shards cannot use a single row stride. Map each
 // packed BF16 pair to (local row, rank) with the native output conversion.
-template <int CPSize, class Base> struct Fp8InterleavedEpilogue : Base {
+template <int CPSize, class Base, bool ScalarStore = false> struct Fp8InterleavedEpilogue : Base {
     const typename Base::Params& params;
 
     CUTLASS_DEVICE Fp8InterleavedEpilogue(const typename Base::Params& params,
@@ -61,7 +61,12 @@ template <int CPSize, class Base> struct Fp8InterleavedEpilogue : Base {
                 const int row = (r % rows) * CPSize + r / rows;
                 auto pair = convert(*reinterpret_cast<const Fragment*>(&accumulators(i)));
                 auto dst = params.ptr_D + int64_t(row) * N + c;
-                *reinterpret_cast<decltype(pair)*>(dst) = pair;
+                if constexpr (ScalarStore) {
+                    dst[0] = pair[0];
+                    dst[1] = pair[1];
+                } else {
+                    *reinterpret_cast<decltype(pair)*>(dst) = pair;
+                }
             }
         }
     }

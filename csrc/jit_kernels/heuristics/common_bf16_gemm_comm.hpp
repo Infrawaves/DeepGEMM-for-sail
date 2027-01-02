@@ -749,7 +749,7 @@ inline auto get_bf16_gemm_ag_native_config(int m, int n, int k, std::optional<Ge
     const int sms_budget = deep_gemm_bf16_common::get_num_tensor_sms_810e();
     auto config = configs ? *configs : b_n_major ? get_bf16_gemm_comm_tile(m, n, k, true, wk, owner_rows, true)
         : deep_gemm_bf16_common::get_dense_bf16_nt_config(
-            m, n, k, sms_budget, wk, policies, from_lut, deep_gemm_bf16_common::is_full_m890p(sms_budget));
+            m, n, k, sms_budget, wk, policies, from_lut, {deep_gemm_bf16_common::is_full_m890p(sms_budget), false});
     if (memory_policies) *memory_policies = policies;
     auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
     if (!wk)
