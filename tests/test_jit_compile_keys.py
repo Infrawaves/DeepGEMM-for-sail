@@ -374,6 +374,8 @@ int int8_checks() {
     count += check_change<Runtime>(prefetched, [](auto& a) { a.vector_store = true; }, "dense FP8 BF16x4 store");
     auto vectorized = prefetched;
     vectorized.vector_store = true;
+    count += check_change<Runtime>(vectorized, [](auto& a) { a.cp_size = 8; }, "dense FP8 CP output");
+    count += check_change<Runtime>(vectorized, [](auto& a) { a.scale_row_stride = 128; }, "dense FP8 packet scale");
     count += check_change<Runtime>(vectorized, [](auto& a) { a.group_m_tiles = 1; }, "dense FP8 N traversal");
     auto tail = vectorized;
     tail.launch_info = {256, 256, 128, 64, 64, 128, false, 4, "Normal", "fp8", false};

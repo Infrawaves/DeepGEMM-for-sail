@@ -41,9 +41,19 @@ def check(m, n, dtype_name, expected, mode):
         deep_gemm.set_num_sms(24)
         assert deep_gemm.get_num_sms() == 24
     configs = (39, 256, 256, 128, 64, 64, 4, (0, 0, 0))
-    auto_select = mode in ("lut", "auto", "limited")
-    deep_gemm.int8_gemm_nt((a, sa), (b, sb), out, configs=None if auto_select else configs)
     ref = ((a.float() * sa[:, None]) @ (b.float() * sb[:, None]).T).bfloat16()
+    if mode == "interleave":
+        # 384 rows per shard: a full tile can span two shards, including in the split wave.
+        packet = torch.empty((m, k + 128), device="cuda", dtype=torch.uint8)
+        x = packet[:, :k].view(dtype)
+        scales = packet[:, k:k + 4].view(torch.float32)
+        x.copy_(a)
+        scales.copy_(sa[:, None])
+        deep_gemm.fp8_gemm_nt((x, scales), (b, sb[:, None]), out, cp_size=8)
+        ref = ref.view(8, -1, n).transpose(0, 1).reshape(m, n)
+    else:
+        auto_select = mode in ("lut", "auto", "limited")
+        deep_gemm.int8_gemm_nt((a, sa), (b, sb), out, configs=None if auto_select else configs)
     assert torch.isfinite(out).all().item()
     diff = calc_diff(out, ref)
     assert diff < 1e-4, diff
@@ -55,6 +65,8 @@ def check(m, n, dtype_name, expected, mode):
     if expected.startswith("DenseTail") or mode in ("prefetch", "limited"):
         assert re.search(r"\bTileScheduler,\s*true\b", source), "missing next-tile prefetch"
     assert ("Fp8ChannelwiseMainloop" in source) == (mode == "promotion")
+    if mode == "interleave":
+        assert "Fp8InterleavedEpilogue<8," in source and re.search(r"TileScheduler,\s*true,\s*true", source)
     if mode == "lut":
         # Switching strategy in the same process must not alias the JIT key.
         out.fill_(float("nan"))
@@ -106,6 +118,7 @@ if __name__ == "__main__":
             (513, 5120, fp8, "DenseGemmKernel", "prefetch"),
             # Auto 256x256: 288 tiles leave 15 on 39 CUs, but no tail on 24.
             (3072, 6144, fp8, "DenseTailKernel2", "auto"),
+            (3072, 6144, fp8, "DenseTailKernel2", "interleave"),
             (3072, 6144, fp8, "DenseGemmKernel", "limited"),
             (528, 6912, fp8, "DenseGemmKernel", "lut"),
             (528, 6912, fp8, "DenseGemmKernel", "promotion"),

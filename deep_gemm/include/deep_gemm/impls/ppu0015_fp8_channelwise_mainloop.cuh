@@ -72,6 +72,9 @@ template <int CPSize, class Base, bool ScalarStore = false> struct Fp8Interleave
     }
 };
 
+template <int CPSize, class Base, bool ScalarStore>
+inline constexpr int kernel::kOutputCPSize<Fp8InterleavedEpilogue<CPSize, Base, ScalarStore>> = CPSize;
+
 } // namespace cutlass::gemm
 
 namespace cutlass::gemm::collective {

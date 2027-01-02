@@ -44,7 +44,7 @@ using namespace cute;
 
 namespace cutlass::gemm {
 
-template<int Stages_, typename Schedule_ = KernelAiuMultistage, bool DenseS2Opt_ = false>
+template<int Stages_, typename Schedule_ = KernelAiuMultistage, bool DenseS2Opt_ = false, int ScaleRowStride = 1>
 struct MainloopPPUAiuA8W8 {
   constexpr static int Stages = Stages_;
   using ArchTag = arch::PPU0015;
@@ -64,6 +64,7 @@ template <
   int Stages,
   class KernelSchedule,
   bool DenseS2Opt,
+  int ScaleRowStride,
   class TileShape_,
   class ElementA_,
   class StrideA_,
@@ -80,7 +81,7 @@ template <
   class TransformB_>
 struct CollectiveMma<
     Arch_,
-    MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt>,
+    MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt, ScaleRowStride>,
     TileShape_,
     ElementA_,
     StrideA_,
@@ -98,7 +99,7 @@ struct CollectiveMma<
   //
   // Type Aliases
   //
-  using DispatchPolicy = MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt>;
+  using DispatchPolicy = MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt, ScaleRowStride>;
   using TileShape = TileShape_;
   using ElementA = ElementA_;
   using StrideA = StrideA_;
@@ -254,7 +255,8 @@ struct CollectiveMma<
     Tensor gB = local_tile(mB_nk, TileShape{}, take<0,3>(blk_coord_mnkl), Step< X,_1,_1>{});  // (BLK_N,BLK_K,k)
 
     // // load init scale A/B
-    Tensor mSFA_mk = make_tensor(make_gmem_ptr(params.ptr_scale_A + offset_m), make_shape(M,1));      // (n,scale_k,l)
+    Tensor mSFA_mk = make_tensor(make_gmem_ptr(params.ptr_scale_A + offset_m * ScaleRowStride),
+                                 make_shape(M,1), make_stride(Int<ScaleRowStride>{}, _1{}));
     auto sfa_shape = make_shape(Int<CTA_M>{}, Int<1>{});
     Tensor gSFA = local_tile(mSFA_mk, sfa_shape, make_coord(m_coord, _));    // (BLK_N, 1, scale_k)
     Tensor iSFA_mk = make_identity_tensor(sfa_shape);
@@ -655,6 +657,8 @@ CUTLASS_PRAGMA_UNROLL
 
 namespace cutlass::gemm::kernel {
 
+template <class Epilogue> inline constexpr int kOutputCPSize = 1;
+
 /// Simplified DeepGemmUniversal for DenseGemm only.
 /// N and K are read at runtime from TileSchedulerParams (no compile-time SHAPE_N/K).
 template <
@@ -799,7 +803,8 @@ public:
 
   // A lane owns two BF16 pairs eight columns apart. Adjacent lanes exchange
   // one pair so the even lane stores columns 0..3 and the odd lane 8..11.
-  template <class Block = TileShape, class Mma = TiledMma, class Coord, class Residue, class Value>
+  template <int CPSize = kOutputCPSize<CollectiveEpilogue>, class Block = TileShape, class Mma = TiledMma,
+            class Coord, class Residue, class Value>
   CUTLASS_DEVICE static void store_bf16x4(Params const& params, Coord coord, Residue remain,
                                         int thread_idx, Value value) {
     using namespace cute;
@@ -841,6 +846,13 @@ public:
           const int shift = delta * odd;
           if (FullPanels || (get<0>(pos) < get<0>(remain) && get<1>(pos) + shift + 3 < get<1>(remain))) {
             auto ptr = dst(make_coord(_,i,0),m,n).data().get() + shift;
+            if constexpr (CPSize > 1) {
+              // The shuffle only changes columns. A tile may cross a CP shard boundary.
+              const int shard_rows = params.scheduler.shape_m / CPSize;
+              const int row = get<0>(coord) * size<0>(Block{}) + get<0>(pos);
+              const int out_row = (row % shard_rows) * CPSize + row / shard_rows;
+              ptr += int64_t(out_row - row) * get<0>(params.epilogue.dD);
+            }
             *reinterpret_cast<uint2*>(ptr) = make_uint2(odd ? peer : p[0], odd ? p[1] : peer);
           }
         }

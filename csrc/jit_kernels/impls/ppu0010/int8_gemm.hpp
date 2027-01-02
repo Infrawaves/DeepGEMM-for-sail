@@ -328,7 +328,7 @@ __global__ void {10}(
         SourceConfig source;
         // Standalone long-dot accuracy correction, independent of communication.
         if constexpr (std::is_same_v<Kernel, Components>) {
-            if (needs_fp8_promotion(args) || args.scale_row_stride != 1) {
+            if (needs_fp8_promotion(args)) {
                 source.header = "deep_gemm/impls/ppu0015_fp8_channelwise_mainloop.cuh";
                 source.dispatch = "cutlass::gemm::Fp8ChannelwiseMainloop";
                 if (args.scale_row_stride != 1) {
@@ -337,11 +337,13 @@ struct StridedScalePolicy : cutlass::gemm::Fp8ChannelwisePolicy {{
     static constexpr int ScaleRowStride = {};
 }};
 )", args.scale_row_stride);
-                    source.dispatch_arguments = fmt::format(", cutlass::gemm::Fp8Promotion<{}>, StridedScalePolicy",
-                                                            needs_fp8_promotion(args));
+                    source.dispatch_arguments = ", cutlass::gemm::Fp8Promotion<>, StridedScalePolicy";
                 }
-            } else if (args.tail_factor) {
-                source.kernel = fmt::format("cutlass::gemm::kernel::DenseTailKernel{}", args.tail_factor);
+            } else {
+                if (args.scale_row_stride != 1)
+                    source.dispatch_arguments = fmt::format(", {}", args.scale_row_stride);
+                if (args.tail_factor)
+                    source.kernel = fmt::format("cutlass::gemm::kernel::DenseTailKernel{}", args.tail_factor);
             }
             if (args.cp_size > 1) {
                 source.header = "deep_gemm/impls/ppu0015_fp8_channelwise_mainloop.cuh";
@@ -1005,8 +1007,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         // or an odd row stride requires scalar stores even on complete tiles.
         args.scalar_store = dtype == torch::kFloat8_e4m3fn &&
             ((reinterpret_cast<uintptr_t>(converted_output) & 3u) || (n & 1));
-        // The direct BF16x4 store bypasses the CP row mapping in the epilogue.
-        args.vector_store = cp_size == 1 && !args.scalar_store && args.prefetch_next &&
+        args.vector_store = !args.scalar_store && args.prefetch_next &&
             (vector_decode || vector_square || vector_panel) &&
             out.is_contiguous() && reinterpret_cast<uintptr_t>(converted_output) % 8 == 0;
         // Traverse N first if B fits, or if two waves of full B tiles and
@@ -1139,11 +1140,11 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         lhs.scalar_type() == torch::kFloat8_e4m3fn &&
         (configs.has_value() || !deep_gemm_lut::get_runtime_config(
             m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value());
-    const bool plain_fp8 = allow_prefetch && cp_size == 1 && !configs.has_value();
+    const bool plain_fp8 = allow_prefetch && !configs.has_value();
     const bool default_dense = plain_fp8 && num_sms == device_runtime->get_prop()->multiProcessorCount &&
         !deep_gemm_adaptive::int8_adaptive_override().has_value();
     // The narrow grid uses four K groups on both backends.
-    if (default_dense && m <= 16 && !use_dense_fp8_promotion(k)) {
+    if (default_dense && cp_size == 1 && m <= 16 && !use_dense_fp8_promotion(k)) {
         int warp_k = 0;
         const auto split = deep_gemm_int8::fp8_dense_narrow_k(m, n, k, num_sms, warp_k);
         // CUTLASS3 uses packed scales and a pairwise BF16 store.
@@ -1162,15 +1163,13 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         }
     }
     // Only restricted grids and explicit adaptive overrides use this selector above M128.
-    if (plain_fp8 && m <= (default_dense ? 128 : 512) &&
+    if (plain_fp8 && cp_size == 1 && m <= (default_dense ? 128 : 512) &&
         try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms))
         return;
 
-    // Strided packet scales use the channelwise mainloop, which has no next-tile inputs.
-    const bool packed_scales = lhs_scales.is_contiguous();
-    const bool allow_dense_opt = default_dense && packed_scales &&
+    const bool allow_dense_opt = default_dense &&
         !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal);
-    const bool medium = default_dense && m > 128;
+    const bool medium = default_dense && cp_size == 1 && m > 128;
     auto launch_panel = [&](const auto& cfg) {
         return cfg && try_launch_fp8_cute_free<false>(
             lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms, "", cfg);
@@ -1181,15 +1180,16 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         if (!cfg) cfg = deep_gemm_fp8_cf::select_fp8_short_grid(m, n, k, num_sms);
         if (launch_panel(cfg)) return;
     }
-    const auto config = a8w8_config(lhs, m, n, k, num_sms, configs, !has_c && packed_scales && cp_size == 1);
+    const auto config = a8w8_config(lhs, m, n, k, num_sms, configs, !has_c);
     if (medium) {
         const auto cfg = deep_gemm_fp8_cf::select_fp8_dense_medium_config(
             m, n, k, num_sms, config, allow_dense_opt,
             (reinterpret_cast<uintptr_t>(out.data_ptr()) & 3u) || (out.stride(0) & 1));
         if (launch_panel(cfg)) return;
     }
-    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config, nullptr,
-                                allow_dense_opt, allow_prefetch && packed_scales, cp_size);
+    const bool pack_scales = lhs.scalar_type() == torch::kInt8 && !lhs_scales.is_contiguous() && !is_compile_only();
+    launch_a8w8_per_channel_nt(lhs, pack_scales ? lhs_scales.contiguous() : lhs_scales,
+                               rhs, rhs_scales, out, m, n, k, config, nullptr, allow_dense_opt, allow_prefetch, cp_size);
 }
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,

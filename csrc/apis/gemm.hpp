@@ -333,7 +333,8 @@ void int8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT((a.second.size(0) == m) && (a.second.scalar_type() == torch::kFloat32));
     DG_HOST_ASSERT((b.second.size(0) == n) && (b.second.scalar_type() == torch::kFloat32));
-    if (!a.first.is_contiguous() || !a.second.is_contiguous() || cp_size != 1) {
+    if (!a.first.is_contiguous() || cp_size != 1 ||
+        (a.first.scalar_type() == torch::kFloat8_e4m3fn && !a.second.is_contiguous())) {
         TORCH_CHECK(is_ppu1v5_device() && a.first.scalar_type() == torch::kFloat8_e4m3fn && !c &&
                     a.second.dim() == 2 && a.second.size(1) == 1 && a.second.stride(0) > 0 &&
                     a.second.stride(0) <= INT_MAX && a.first.stride(1) == 1 && a.first.stride(0) >= k &&
