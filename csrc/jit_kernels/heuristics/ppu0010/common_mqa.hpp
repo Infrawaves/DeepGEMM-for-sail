@@ -721,7 +721,8 @@ static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_
     if (qk_dtype == torch::kFloat8_e4m3fn and num_heads == 32 and head_dim == 128 and
         logits_dtype == torch::kFloat32 and not is_compressed and seq_len_k >= 32768 and
         get_ppu_arch() == AC_PPU0015) {
-        MqaLogitsConfig config{8, 256, 256, 32, 128, 1, 4};
+        // A 64 x 64 warp tile reuses K across two queries without increasing the accumulator footprint.
+        MqaLogitsConfig config{8, 256, 256, 64, 64, 1, 4};
         config.schedule = MqaLogitsSchedule::QKVGrid;
         config.kv_partitions = ceil_div(seq_len_k, config.block_kv);
         return config;

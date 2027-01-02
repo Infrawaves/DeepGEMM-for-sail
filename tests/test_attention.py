@@ -290,6 +290,43 @@ def test_fp4_mqa_compressed_boundaries():
     print('PASS: FP4 compressed MQA short & wide (512x128) interior, boundaries and Q tail')
 
 
+def test_fp8_mqa_split_kv_replay():
+    if not is_ppu1v5_device():
+        return
+    # Exercise an empty Q tile, a single KV tile, a long split and a partial Q tile.
+    nq, nk, heads, dim = 29, 32769, 32, 128
+    q = torch.randint(-8, 9, (nq, heads, dim), device='cuda').float().to(torch.float8_e4m3fn)
+    k = torch.randint(-8, 9, (nk, dim), device='cuda').float().to(torch.float8_e4m3fn)
+    scales = torch.rand(nk, device='cuda') / 64 + 1 / 128
+    weights = torch.randint(-4, 5, (nq, heads), device='cuda').float()
+    rows = torch.arange(nq, device='cuda', dtype=torch.int32)
+    starts = rows * 3
+    starts[:8] = 0
+    ends = torch.full_like(starts, nk)
+
+    def score():
+        return deep_gemm.fp8_mqa_logits(q, (k, scales), weights, starts, ends, clean_logits=False)
+
+    score()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        logits = score()
+    for short in (False, True, False):
+        ends.fill_(nk)
+        if short:
+            ends[:8] = starts[:8]
+            ends[8:16] = starts[8:16] + 1
+            ends[16:24] = starts[16:24] + 257
+        logits.fill_(float('nan'))
+        graph.replay()
+        # Integer dot products and weighted sums are exact before the final K scale.
+        scores = torch.einsum('qhd,kd->qhk', q.float(), k.float()).relu()
+        expected = (scores * weights[:, :, None]).sum(dim=1) * scales
+        cols = torch.arange(nk, device='cuda')[None, :]
+        valid = (starts[:, None] <= cols) & (cols < ends[:, None])
+        torch.testing.assert_close(logits[valid], expected[valid], rtol=0, atol=0)
+
+
 def test_fp4_mqa_packed_replay():
     if not is_ppu1v5_device():
         return
@@ -1760,6 +1797,7 @@ if __name__ == '__main__':
     test_per_layer_cache_view()
     test_paged_int8_page_boundaries()
     test_mqa_logits_loop()
+    test_fp8_mqa_split_kv_replay()
     test_mqa_compressed_boundaries()
     test_fp4_mqa_compressed_boundaries()
     test_fp4_mqa_packed_replay()

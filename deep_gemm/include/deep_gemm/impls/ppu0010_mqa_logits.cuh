@@ -36,6 +36,8 @@ public:
   // WARP_Q == 4 (4-head avg tile): parity-split epilogue, each lane loads/stores
   // only its own kv row half (see operator()). Applies to both float and bf16 logits
   static constexpr bool kWq4 = WARP_Q == 4 && kNumHeads == 4;
+  static constexpr bool kPairedFP8 = WARP_Q == 2 && kNumHeads == 32 && !kIsCompressedLogits &&
+      cute::is_same_v<ElementQK, cutlass::float_e4m3_t> && kScaleMode == deep_gemm::kScaleModeWeights;
   static constexpr bool kUseFullKVStores = kIsCompressedLogits && !kIsFP8H8 &&
       kScaleMode == deep_gemm::kScaleModeWeights &&
       (cute::is_same_v<ElementLogits, float> ||
@@ -363,7 +365,7 @@ public:
         if constexpr (kScaleMode == deep_gemm::kScaleModeWeights) {
             // The host rejects weighted H4; H8 may have four queries per warp.
             deep_gemm::load_weights_from_smem_ld_shared<ElementWeights, ElementLogits,
-                (kIsFP8H8 ? WARP_QH : kNumHeads)>(
+                (kIsFP8H8 || kPairedFP8 ? WARP_QH : kNumHeads)>(
                 sSFB(_,_,0), weights, lane_idx, warp_q_idx);
         } else if constexpr (kScaleMode == deep_gemm::kScaleModeQRow) {
             // The weights slot carries the per-Q-row float scale; clamped for partial tail blocks
@@ -379,9 +381,8 @@ public:
         float * smem_kv_scales = sSFA(_,_,kv_stage_idx).data().get();
         for (int m = 0; m < kMmaIterM; m++) {
             uint32_t mma_offset = m * InstM;
-            if constexpr (kScaleMode == deep_gemm::kScaleModeQHead || kWq4 || kIsFP8H8) {
-                // H4 AVG and H8 lanes each store one KV row half, so load
-                // only the scale owned by this lane's parity.
+            if constexpr (kScaleMode == deep_gemm::kScaleModeQHead || kWq4 || kIsFP8H8 || kPairedFP8) {
+                // Load only the scale for the KV row half owned by this lane.
                 scale_kv_array[m] = deep_gemm::tix::ld_shared(smem_kv_scales + warp_offset + mma_offset + v_offset_mine);
                 if constexpr (kScaleMode != deep_gemm::kScaleModeWeights) {
                     scale_kv_array[m] *= kInvSqrtHeadDim;
@@ -397,6 +398,17 @@ public:
         }
     };
 
+    // Keep one score per lane and M fragment. Issue the previous tile's
+    // stores after the next MMA, before releasing the other warp group.
+    float pending[kMmaIterM];
+    auto store_pending = [&](uint32_t block_q_idx, uint32_t kv_start, uint32_t kv_block_idx) {
+        const uint32_t q_idx = block_q_idx * BLOCK_Q + warp_q_idx * WARP_Q + (lane_idx % 4) / 2;
+        const uint32_t key = kv_start + kv_block_idx * BLOCK_KV + warp_offset + v_offset_mine;
+        #pragma unroll
+        for (int m = 0; m < kMmaIterM; ++m)
+            params.logits[q_idx * params.stride_k + key + m * InstM] = pending[m];
+    };
+
     auto epilogue = [&](uint32_t block_q_idx, uint32_t kv_start, uint32_t kv_block_idx, auto full_kv_tag) {
         const auto& kv_offset = kv_start + kv_block_idx * BLOCK_KV + warp_offset;
         static constexpr uint32_t kNumAccumPerMma = 8;
@@ -406,7 +418,7 @@ public:
         for (int m = 0; m < kMmaIterM; m++) {
             uint32_t mma_offset = m * InstM;
             float scale_kv_0, scale_kv_1;
-            if constexpr (kScaleMode != deep_gemm::kScaleModeQHead && !kWq4 && !kIsFP8H8) {
+            if constexpr (kScaleMode != deep_gemm::kScaleModeQHead && !kWq4 && !kIsFP8H8 && !kPairedFP8) {
                 scale_kv_0 = scale_kv_array[m * 2];
                 scale_kv_1 = scale_kv_array[m * 2 + 1];
                 if constexpr (kScaleMode != deep_gemm::kScaleModeWeights && WARP_Q == 1) {
@@ -443,6 +455,22 @@ public:
                         }
                     }
                 }
+            } else if constexpr (kPairedFP8) {
+                // Four lanes share two queries and two KV rows. XOR 1 leaves
+                // the low/high row on even/odd lanes. XOR 2 leaves query 0/1
+                // on lanes 0-1/2-3, preserving the original FP32 reduction order.
+                auto fragments = logical_divide(accum, make_tile(_, _, Int<kNumHeads / InstN>{}));
+                float partial[WARP_Q];
+                #pragma unroll
+                for (int q = 0; q < WARP_Q; ++q) {
+                    float lo, hi;
+                    deep_gemm::float_epilogue_reduce_weights(fragments(_, _, make_coord(_, q)), m,
+                        weights + q * (kNumHeads / 4), lo, hi);
+                    const float other = __shfl_xor_sync(0xffffffffu, r_mine ? lo : hi, 1);
+                    partial[q] = (r_mine ? hi : lo) + other;
+                }
+                const float other = __shfl_xor_sync(0xffffffffu, lane_idx & 2 ? partial[0] : partial[1], 2);
+                pending[m] = ((lane_idx & 2 ? partial[1] : partial[0]) + other) * scale_kv_array[m];
             } else if constexpr (kIsFP8H8) {
                 CUTE_STATIC_ASSERT(WARP_Q == 2 * MmaIterN{});
                 #pragma unroll
@@ -735,6 +763,9 @@ public:
             // load scale from tsm to vreg before warp_interleave_arrive
             load_kv_scale_s2r(kv_stage_idx);
 
+            if constexpr (kPairedFP8) {
+                if (kv_block_idx > 0) store_pending(block_q_idx, kv_start, kv_block_idx - 1);
+            }
             deep_gemm::warp_interleave_arrive<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
 
             // Reduce + store logits
@@ -756,6 +787,9 @@ public:
             clear(accum);
         }
 
+        if constexpr (kPairedFP8) {
+            if (num_kv_blocks > 0) store_pending(block_q_idx, kv_start, num_kv_blocks - 1);
+        }
         deep_gemm::warp_interleave_end<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
 
         cp_async_wait<0>();
