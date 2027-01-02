@@ -1123,7 +1123,6 @@ using AllGather = gemm_comm::Fp8GemmAGProblem<{23},{24},{25},{26},{27},{28},{29}
         const auto& p = a.protocol;
         typename Native::SourceConfig source;
         source.declarations = problem_declaration(a);
-        source.kernel_arguments = "AllGather, ";
         const bool late_rank = !Channelwise && p.tile_packet && a.operation.late_wait;
         const bool async_stripes = p.scale_stripes && !a.operation.late_wait;
         const bool native_bounds =
@@ -1135,6 +1134,7 @@ using AllGather = gemm_comm::Fp8GemmAGProblem<{23},{24},{25},{26},{27},{28},{29}
         if constexpr (Channelwise) {
             source.header = "deep_gemm/gemm_comm/fp8_channelwise_gemm_comm.cuh";
             source.kernel = "gemm_comm::Fp8ChannelwiseAGGemm";
+            source.kernel_arguments = fmt::format("AllGather, {}, ", a.tail_factor);
             source.dispatch = "cutlass::gemm::Fp8ChannelwiseMainloop";
             source.dispatch_arguments =
                 ", gemm_comm::Fp8ChannelwiseAGPolicy<AllGather>::Promotion, "
@@ -1143,6 +1143,7 @@ using AllGather = gemm_comm::Fp8GemmAGProblem<{23},{24},{25},{26},{27},{28},{29}
         } else {
             source.header = "deep_gemm/gemm_comm/fp8_blockwise_gemm_comm.cuh";
             source.kernel = "gemm_comm::Fp8BlockwiseAGGemm";
+            source.kernel_arguments = "AllGather, ";
             const bool native_input = (a.operation.native_mma && p.packed_producer) ||
                                       (!p.quantize && use_ce_column_reuse(a)) ||
                                       (p.tile_packet && a.m / a.world % a.launch_info.block_m);

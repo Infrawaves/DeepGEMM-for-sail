@@ -142,6 +142,42 @@ public:
                use_dense_fp8_promotion(cute::get<2>(args.kernel_params.problem_shape));
     }
 
+    // Dense and the row-packet AG consumer share the output and final-wave policy.
+    static void select_output_schedule(Args& args, const torch::Tensor& out, int64_t tiles, bool allow_prefetch,
+                                       bool vector_decode = false, bool vector_panel = false) {
+        const auto& info = args.launch_info;
+        const int block_m = info.block_m, block_n = info.block_n, block_k = info.block_k;
+        const int warp_m = info.warp_m, warp_n = info.warp_n, warp_k = info.warp_k, num_stages = info.num_stages;
+        const auto& params = args.kernel_params;
+        const auto& shape = params.problem_shape;
+        const int m = cute::get<0>(shape), n = cute::get<1>(shape), k = cute::get<2>(shape);
+        const int num_sms_new = params.hw_info.cu_count;
+        const auto converted_output = params.collective_epilogue_params.ptr_D;
+        const bool vector_square = block_m == 256 && block_n == 256 &&
+            warp_m == 64 && warp_n == 64 && num_stages == 4;
+        args.vector_store = !args.scalar_store && args.prefetch_next &&
+            (vector_decode || vector_square || vector_panel) &&
+            out.is_contiguous() && reinterpret_cast<uintptr_t>(converted_output) % 8 == 0;
+        // Traverse N first if B fits, or if two waves of full B tiles and
+        // the two A tiles they can span fit the same LLC reuse budget.
+        constexpr int64_t reuse_budget = 32LL << 20;
+        if (args.vector_store && !vector_panel && tiles > 8 * num_sms_new && n % block_n == 0 &&
+            (int64_t(n) * k <= reuse_budget || 2LL * (num_sms_new * block_n + block_m) * k <= reuse_budget))
+            args.group_m_tiles = 1;
+        // Preserve automatic tile selection. Only split an underfilled last
+        // wave, or prefetch when a full CTA has another tile to consume.
+        if (allow_prefetch && vector_square && block_k == 128 && warp_k == block_k &&
+            m >= 192 && k >= 512 && n % block_n == 0 && num_sms_new > 0 &&
+            !needs_fp8_promotion(args)) {
+            const auto rem = tiles % num_sms_new;
+            if (rem > 0 && rem * 2 <= num_sms_new)
+                args.tail_factor = rem * 4 <= num_sms_new ? 4 : 2;
+            // DenseTailKernel defaults to prefetch. Use one key and source for both entry paths.
+            if (args.tail_factor || tiles > num_sms_new)
+                args.prefetch_next = true;
+        }
+    }
+
     static bool full_panel_store(const Args& args) {
         const auto& info = args.launch_info;
         const auto& shape = args.kernel_params.problem_shape;
@@ -1001,33 +1037,12 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         const bool vector_decode = prefetch_decode && tiles <= 2LL * num_sms_new && warp_n == 32 &&
             ((num_stages == 2 && block_m == warp_m && warp_m <= 64) ||
              (num_stages == 3 && warp_m <= 112 && n % block_n != 0));
-        const bool vector_square = block_m == 256 && block_n == 256 &&
-            warp_m == 64 && warp_n == 64 && num_stages == 4;
         // DefaultEpilogueNoTsm also writes BF16 pairs. A one-element view offset
         // or an odd row stride requires scalar stores even on complete tiles.
         args.scalar_store = dtype == torch::kFloat8_e4m3fn &&
             ((reinterpret_cast<uintptr_t>(converted_output) & 3u) || (n & 1));
-        args.vector_store = !args.scalar_store && args.prefetch_next &&
-            (vector_decode || vector_square || vector_panel) &&
-            out.is_contiguous() && reinterpret_cast<uintptr_t>(converted_output) % 8 == 0;
-        // Traverse N first if B fits, or if two waves of full B tiles and
-        // the two A tiles they can span fit the same LLC reuse budget.
-        constexpr int64_t reuse_budget = 32LL << 20;
-        if (args.vector_store && !vector_panel && tiles > 8 * num_sms_new && n % block_n == 0 &&
-            (int64_t(n) * k <= reuse_budget || 2LL * (num_sms_new * block_n + block_m) * k <= reuse_budget))
-            args.group_m_tiles = 1;
-        // Preserve automatic tile selection. Only split an underfilled last
-        // wave, or prefetch when a full CTA has another tile to consume.
-        if (allow_prefetch && vector_square && block_k == 128 && warp_k == block_k &&
-            m >= 192 && k >= 512 && n % block_n == 0 && num_sms_new > 0 &&
-            !PPU0015_DenseINT8GemmCutlass3Runtime::needs_fp8_promotion(args)) {
-            const auto rem = tiles % num_sms_new;
-            if (rem > 0 && rem * 2 <= num_sms_new)
-                args.tail_factor = rem * 4 <= num_sms_new ? 4 : 2;
-            // DenseTailKernel defaults to prefetch. Use one key and source for both entry paths.
-            if (args.tail_factor || tiles > num_sms_new)
-                args.prefetch_next = true;
-        }
+        PPU0015_DenseINT8GemmCutlass3Runtime::select_output_schedule(
+            args, out, tiles, allow_prefetch, vector_decode, vector_panel);
 
         const auto& runtime = compiler->build_cached<PPU0015_DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
         const auto& kernel = runtime->kernel;

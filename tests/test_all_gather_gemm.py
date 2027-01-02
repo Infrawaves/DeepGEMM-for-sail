@@ -1342,6 +1342,56 @@ def check_promotion(m, n, k):
     return dict(m=m, n=n, k=k, relative=worst, changed_input_graph=True, cancellation=True)
 
 
+def check_fp8_projection(group):
+    from sglang.kernels.ops.quantization.quant_fp8_packet import quant_fp8_packet
+
+    tp, rank, k = group.size(), group.rank(), 7168
+    # Full and partial CP shards, split final waves and a predicated N tail.
+    shapes = [(3072, 6144), (9216, 6144), (16352, 6288), (16384, 6144)]
+    ws = workspace(group, "channelwise", max(m for m, _ in shapes), None, k)
+    rng = torch.Generator(device=ws.device).manual_seed(98221 + rank)
+    graph = None
+    try:
+        for m, n in shapes:
+            x = torch.empty((m // tp, k), device=ws.device, dtype=torch.bfloat16)
+            weight = make_weight(n, k, "channelwise", rng)
+            out = x.new_empty((m, n))
+            expected = torch.empty_like(out)
+            for cp in (False, True):
+                projection = ws.prepare_fp8_projection(m, n, interleave=cp)
+                assert projection is not None
+                local = projection.local_packet
+                packets = local.new_empty((m, local.size(1)))
+
+                def project():
+                    quant_fp8_packet(x, local, projection.epoch_state, rank, tp, ws.num_sms, projection.ready_chunks)
+                    projection(weight, out)
+
+                x.normal_(generator=rng)
+                project()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    project()
+                for step in range(2):
+                    x.normal_(generator=rng)
+                    out.fill_(float("nan"))
+                    if rank == step:
+                        time.sleep(0.003)
+                    graph.replay()
+                    # Use exactly the producer's FP8 codes and scales, independently gathered.
+                    dist.all_gather_into_tensor(packets, local, group=group)
+                    a = packets[:, :k].view(torch.float8_e4m3fn)
+                    sa = packets[:, k:k + 4].view(torch.float32)
+                    deep_gemm.fp8_gemm_nt((a.contiguous(), sa.contiguous()), weight, expected)
+                    ref = expected.view(tp, -1, n).transpose(0, 1).reshape(m, n) if cp else expected
+                    check_output(out, ref)
+                graph = None
+        return dict(projection_shapes=shapes, cp=True, changed_input_graph=True)
+    finally:
+        graph = None
+        ws.close()
+
+
 def check_gathered_fp8_gemm(tp):
     # Feed the same shape with packed and strided scales to exercise the JIT key.
     m, n, k = tp * 257, 144, 7168
@@ -1604,6 +1654,7 @@ def main():
     parser.add_argument("--precision", choices=("bf16", "channelwise", "blockwise", "all"), default="all")
     parser.add_argument("--route", choices=("auto", "packet", "native"), default="auto", help="benchmark transport")
     parser.add_argument("--check-large-copy", action="store_true", help="TP2 FP8 Native CE copy beyond 2 GiB per shard")
+    parser.add_argument("--check-fp8-projection", action="store_true", help="CE projection with SGLang packet quantization")
     parser.add_argument("--check-mismatch", action="store_true", help="bounded TP2 initialization checks")
     parser.add_argument("--compile-only", action="store_true", help="compile distributed smoke or replay cases")
     parser.add_argument("--caselist", type=Path, help="replay recorded AllGatherGemm cases for one TP group")
@@ -1637,6 +1688,8 @@ def main():
             if tp != 2:
                 raise ValueError("--check-mismatch requires TP2")
             finish(args, [check_workspace_mismatch(group)])
+        elif args.check_fp8_projection:
+            finish(args, [check_fp8_projection(group)])
         elif args.check_large_copy:
             if tp != 2 or args.precision == "bf16":
                 raise ValueError("--check-large-copy requires TP2 and FP8")

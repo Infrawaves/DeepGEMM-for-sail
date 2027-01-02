@@ -123,10 +123,19 @@ inline auto prepare_channelwise_gemm_ag_kernel(const std::pair<torch::Tensor, to
                       .launch_args = {dim3(geometry.resident_sms), dim3(geometry.warps * 32), std::get<0>(smem)},
                       .kernel_params = Native::to_underlying_arguments_rtc(native_args, state.data_ptr()),
                       .type_info = "cutlass::float_e4m3_t"};
+    // Row packets keep the same AIU descriptors across local and remote tiles.
+    // K reduction and promotion use their original shared storage and drain.
+    if (protocol.row_packet && !operation.promote_fp8 && operation.warp_k == 1 &&
+        bk == 128 && k % bk == 0 && k >= stages * bk && n % 16 == 0 && (stages == 3 || stages == 4)) {
+        base.prefetch_next = bm >= 192 && bn >= 192 && geometry.tiles > 2 * sms;
+        Native::select_output_schedule(base, out, geometry.tiles, !operation.late_wait && !operation.local_wave);
+    }
     typename Runtime::Args args{base, m, n, k, rank, world, geometry.padding, operation, protocol,
                                 workspace.order.ranks, interleave};
     auto kernel = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
-    args.launch_args.grid_dim.x = get_gemm_comm_grid(kernel, args.launch_args, geometry.math_tiles);
+    // A split wave may need more CTAs than the original tile count.
+    const int tiles = args.tail_factor ? sms : geometry.math_tiles;
+    args.launch_args.grid_dim.x = get_gemm_comm_grid(kernel, args.launch_args, tiles);
     TORCH_CHECK(int(args.launch_args.grid_dim.x) > geometry.comm_ctas, "FP8 AllGather kernel cannot reside");
     return GemmCommLaunchPlan<Runtime>{std::move(args), std::move(kernel), sms};
 }

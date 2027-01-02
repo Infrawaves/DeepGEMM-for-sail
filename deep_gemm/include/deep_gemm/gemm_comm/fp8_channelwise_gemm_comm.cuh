@@ -292,7 +292,8 @@ class Fp8ChannelwiseGemmRS
 
 #endif
 
-template <class AG, class ProblemShape_, class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_>
+template <class AG, int TailFactor, class ProblemShape_, class CollectiveMainloop_, class CollectiveEpilogue_,
+          class TileScheduler_, bool PrefetchNext = false, bool VectorStore = false>
 class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<ProblemShape_, CollectiveMainloop_,
                                                                            CollectiveEpilogue_, TileScheduler_> {
     using Base =
@@ -366,6 +367,8 @@ class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<Probl
     void operator()(Params const &params_in, char *smem_buf) {
 
         auto params = params_in;
+        if constexpr (VectorStore && AG::Interleave)
+            params.scheduler.shape_m = AG::M;  // Keep the CP shard divisor static in the vector store.
         deep_gemm::fp8_ag::ContextFor<AG, MaxThreadsPerBlock> ag(params.workspace, smem_buf);
         const auto original_input_A = params.mainloop.ptr_A;
         const auto original_scale_A = params.mainloop.ptr_scale_A;
@@ -401,10 +404,10 @@ class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<Probl
                                       AG::K >= 6144 && !AG::LocalWave && AG::M >= 8 * AG::World * AG::BM &&
                                       AG::N > (AG::World - 1) * AG::BN &&
                                       4 * ((AG::N + AG::BN - 1) / AG::BN) <= AG::NumSms;
-        using Scheduler =
-            std::conditional_t<ReuseWeights,
-                               deep_gemm::DenseGemmScheduler<TileScheduler::BLOCK_M, TileScheduler::BLOCK_N, 4>,
-                               TileScheduler>;
+        using Mapping = std::conditional_t<ReuseWeights,
+            deep_gemm::DenseGemmScheduler<TileScheduler::BLOCK_M, TileScheduler::BLOCK_N, 4>, TileScheduler>;
+        using Scheduler = std::conditional_t<TailFactor != 0,
+            cutlass::gemm::kernel::DenseFullRoundsScheduler<Mapping, TailFactor>, Mapping>;
         Scheduler deep_scheduler(params.scheduler);
 
         uint32_t m_block_idx, n_block_idx;
@@ -416,7 +419,7 @@ class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<Probl
                 return deep_gemm::gemm_comm::GemmAGNoReadiness{};
         }();
         deep_gemm::fp8_ag::TileTraversal<AG, Scheduler, decltype(ag)> traversal(deep_scheduler, ag);
-        while (traversal.fetch(m_block_idx, n_block_idx)) {
+        const auto remap = [&](uint32_t& m_block_idx) {
             if constexpr (AG::LocalFirst && !AG::SingleMTile) {
                 // Keep the native L2 tile swizzle; rotate its M coordinates to local rows.
                 if constexpr ((AG::M / AG::World) % AG::BM == 0) {
@@ -452,7 +455,18 @@ class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<Probl
                     m_block_idx = (m_block_idx + Start) % ((AG::M + AG::BM - 1) / AG::BM);
                 }
             }
-            if constexpr (!AG::LateWait) {
+        };
+        const auto fetch = [&] {
+            if (!traversal.fetch(m_block_idx, n_block_idx)) return false;
+            remap(m_block_idx);
+            return true;
+        };
+
+        bool active = PrefetchNext && fetch();
+        bool first = true;
+        int phase = 0, prefetched_a = 0;
+        while (PrefetchNext ? active : fetch()) {
+            if constexpr (!AG::LateWait && !PrefetchNext) {
                 ag.wait_rows(int(m_block_idx) * AG::BM, AG::BM);
             }
 
@@ -561,8 +575,33 @@ class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<Probl
                 AG::PacketK ? (AG::PacketK + size<2>(TileShape{}) - 1) / size<2>(TileShape{}) : size<2>(gA);
 
             // Perform the collective scoped MMA
-            collective_mma(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count, residue_mnk, thread_idx,
-                           smem_buf, ag, int(m_block_idx) * AG::BM);
+            if constexpr (PrefetchNext) {
+                static_assert(AG::PacketK && WarpOnK == 1 && DispatchPolicy::Stages >= 3);
+                active = fetch();
+                auto next_coord = make_coord(active ? m_block_idx : m_coord, active ? n_block_idx : n_coord, _, l_coord);
+                auto next_inputs = collective_mma.load_init(input_shape, next_coord, input_mainloop_params, input_m,
+                                                            offset_m, offset_b, ptr_A, ptr_B);
+                const int next_row = active ? int(m_block_idx) * AG::BM : -1;
+                if constexpr (VectorStore) {
+                    prefetched_a = collective_mma(
+                        accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
+                        residue_mnk, thread_idx, smem_buf, ag, int(m_coord) * AG::BM,
+                        next_inputs, phase, first, prefetched_a, next_row, [&](auto value) {
+                            Base::template store_bf16x4<AG::Interleave ? AG::World : 1>(
+                                params, blk_coord_mnkl, residue_mnk, thread_idx, value);
+                        });
+                } else {
+                    prefetched_a = collective_mma(
+                        accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
+                        residue_mnk, thread_idx, smem_buf, ag, int(m_coord) * AG::BM,
+                        next_inputs, phase, first, prefetched_a, next_row);
+                }
+                phase = (phase + k_tile_count + 1) % DispatchPolicy::Stages;
+                first = false;
+            } else {
+                collective_mma(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count, residue_mnk,
+                               thread_idx, smem_buf, ag, int(m_coord) * AG::BM);
+            }
 
             int warp_idx = cutlass::canonical_warp_idx_sync();
             constexpr int WarpsPerK = WarpOnM * WarpOnN;
@@ -578,7 +617,7 @@ class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<Probl
                     accumulators, reinterpret_cast<float *>(smem_buf), warp_idx, lane_idx);
             }
 
-            if (warp_k_idx == 0) {
+            if (!VectorStore && warp_k_idx == 0) {
                 // update params.epilogue for ptrC and ptrD
                 auto params_epilogue_local = params.epilogue;
                 params_epilogue_local.ptr_C += deep_scheduler.curr_offset_c();
@@ -590,7 +629,7 @@ class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<Probl
                 constexpr bool WholeShards = Rows % AG::BM == 0;
                 if constexpr (AG::Interleave && WholeShards) {
                     constexpr int Tiles = Rows / AG::BM;
-                    params_epilogue_local.ptr_D += (m_block_idx / Tiles) * N;
+                    params_epilogue_local.ptr_D += (m_coord / Tiles) * N;
                     get<0>(params_epilogue_local.dD) *= AG::World;
                     get<0>(blk_coord_mnkl) %= Tiles;
                 }
@@ -601,6 +640,17 @@ class Fp8ChannelwiseAGGemm : public cutlass::gemm::kernel::DenseGemmKernel<Probl
                          thread_idx, (char *)&shared_storage.tensors.epilogue);
             }
         } // Scheduler work fetch loop
+        if constexpr (TailFactor) {
+            using Output = std::conditional_t<AG::Interleave,
+                cutlass::gemm::Fp8InterleavedEpilogue<AG::World, CollectiveEpilogue>, CollectiveEpilogue>;
+            using Tail = cutlass::gemm::kernel::DenseTailKernel<ProblemShape, CollectiveMainloop, Output, Mapping, TailFactor>;
+            Tail::run_tail(params, smem_buf, [&](uint32_t& m, int offset, int rows) {
+                // Remap the full tile, then wait only for this CTA's sub-tile.
+                remap(m);
+                const int row = int(m) * AG::BM + offset;
+                if (row < AG::M) ag.wait_rows(row, rows);
+            });
+        }
         ag.finish();
     }
 };

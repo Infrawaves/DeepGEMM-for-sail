@@ -1040,6 +1040,11 @@ public:
                   "Dense tail kernel requires canonical 256x256x128 geometry");
     static_assert(sizeof(typename TailMainloop::SharedStorage) <= Base::SharedStorageSize);
     Base::operator()(params, smem);
+    run_tail(params, smem);
+  }
+
+  template <class KernelParams, class Remap = decltype(nullptr)>
+  CUTLASS_DEVICE static void run_tail(KernelParams const& params, char* smem, Remap remap = nullptr) {
     using namespace cute;
     Scheduler mapping(params.scheduler);
     const uint32_t remaining = mapping.num_blocks % gridDim.x;
@@ -1048,7 +1053,9 @@ public:
     uint32_t original_m, n;
     mapping.get_swizzled_block_idx(mapping.num_aligned_m_blocks,
         mapping.num_blocks - remaining + blockIdx.x / TailFactor, original_m, n);
-    const uint32_t m = original_m * TailFactor + (blockIdx.x & (TailFactor - 1));
+    const uint32_t part = blockIdx.x & (TailFactor - 1);
+    if constexpr (!cute::is_same_v<Remap, decltype(nullptr)>) remap(original_m, part * TM, TM);
+    const uint32_t m = original_m * TailFactor + part;
     const uint32_t M = params.scheduler.shape_m;
     const uint32_t N = params.scheduler.shape_n;
     const uint32_t K = params.scheduler.shape_k;

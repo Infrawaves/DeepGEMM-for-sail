@@ -1020,7 +1020,8 @@ template <class AG, int M, int K, int World, int Rank, int Groups> struct CeCont
 
     template <int Chunk> __device__ static int chunk_for_row(int row) { return row / Chunk; }
 
-    __device__ void wait_whole_sources(const int *flags, int capacity, int row0, int rows) const {
+    template <bool Wait>
+    __device__ bool wait_whole_sources(const int *flags, int capacity, int row0, int rows) const {
         constexpr int LM = M / World;
         const int lane = threadIdx.x % 32;
         const bool needed =
@@ -1034,17 +1035,20 @@ template <class AG, int M, int K, int World, int Rank, int Groups> struct CeCont
                 asm volatile("ppu.ld.relaxed.sys.u32 %0,[%1];" : "=r"(wire) : "l"(flag) : "memory");
             }
             pending = __ballot_sync(0xffffffffu, int32_t(wire - target) < 0);
+            if constexpr (!Wait) return !pending;
             if (pending)
                 asm volatile("ppu.nanosleep.u32 %0;" ::"r"(40));
         } while (pending);
+        return true;
     }
 
-    __device__ void wait_payload(int row0, int rows) const {
+    template <bool Wait = true>
+    __device__ bool wait_payload(int row0, int rows) const {
         constexpr int LM = M / World, Chunk = AG::ChunkRows > 0 ? AG::ChunkRows : 128;
         const auto flags = reinterpret_cast<const int *>(reinterpret_cast<const int64_t *>(state[1])[Rank]);
         const int capacity = int(state[4]);
         if constexpr (Chunk >= LM) {
-            wait_whole_sources(flags, capacity, row0, rows);
+            return wait_whole_sources<Wait>(flags, capacity, row0, rows);
         } else {
             // Enumerate intersecting chunks in logical row order. Each warp
             // imports up to 32 independently ordered ready flags in parallel.
@@ -1067,11 +1071,25 @@ template <class AG, int M, int K, int World, int Rank, int Groups> struct CeCont
                     }
                     bool available = int32_t(wire - target) >= 0;
                     pending = __ballot_sync(0xffffffffu, !available);
-                    if (pending)
+                    if constexpr (!Wait) {
+                        if (pending) return false;
+                    } else if (pending)
                         asm volatile("ppu.nanosleep.u32 %0;" ::"r"(40));
                 } while (pending);
             }
+            return true;
         }
+    }
+
+    // Even and odd chunks use independent CE streams, including on a relay hop.
+    // A later chunk on one stream cannot grant access to the other stream's rows.
+    __device__ bool try_wait_producer(int row0, int rows) const {
+        constexpr int LM = M / World;
+        if (!WaitLocal && row0 >= Rank * LM && min(row0 + rows, M) <= (Rank + 1) * LM)
+            return true;
+        if (!wait_payload<false>(row0, rows)) return false;
+        asm volatile("fence.acquire.sys;" ::: "memory");
+        return true;
     }
 
     __device__ void stage(const void *, const float *) const {}

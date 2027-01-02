@@ -253,14 +253,25 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
 
     using Base::initialize_workspace;
 
-    /// Perform a collective-scoped matrix multiply-accumulate
+    // Return the number of next-tile A groups issued by warp 0. With four
+    // stages and A ready on the second probe, the commit order is:
+    //
+    //    current tile drain             next tile prologue
+    //    scales | B0 | B1+A0 | B2+A1    A2 | A3+B3
+    //
+    // The indices are K steps. A0 and B0 use the same ring slot even
+    // when issued in different groups. The old scale slot holds A3+B3.
     template <class... Ts, class FrgTensorD, class FrgTensorC, class KTileIterator, class ResidueMNK,
-              class Readiness = cute::tuple<>>
-    CUTLASS_DEVICE void operator()(FrgTensorD &accum, cute::tuple<Ts...> const &load_inputs,
-                                   FrgTensorC const &src_accum, KTileIterator k_tile_iter, int k_tile_count,
-                                   ResidueMNK residue_mnk, int thread_idx, char *smem_buf, Readiness const &ready = {},
-                                   int row0 = 0) {
+              class Readiness = cute::tuple<>, class NextInputs = decltype(nullptr), class Store = decltype(nullptr)>
+    CUTLASS_DEVICE int operator()(FrgTensorD &accum, cute::tuple<Ts...> const &load_inputs,
+                                  FrgTensorC const &src_accum, KTileIterator k_tile_iter, int k_tile_count,
+                                  ResidueMNK residue_mnk, int thread_idx, char *smem_buf, Readiness const &ready = {},
+                                  int row0 = 0, NextInputs const &next_inputs = nullptr, int phase = 0,
+                                  bool first = true, int prefetched_a = 0, int next_row = -1, Store store = nullptr) {
         using namespace cute;
+        constexpr bool PrefetchNext = !cute::is_same_v<NextInputs, decltype(nullptr)>;
+        constexpr bool VectorStore = !cute::is_same_v<Store, decltype(nullptr)>;
+        int next_a_count = 0;
 
         static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
         static_assert(is_rmem<FrgTensorC>::value, "C tensor must be rmem resident.");
@@ -308,7 +319,7 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
             FullKTiles && Policy::M >= 32 * CTA_M && Policy::K > 2048 && Policy::K <= 4096 && FixedKTiles > DispatchPolicy::Stages;
         if constexpr (FixedRefill || UnrollShortK)
             k_tile_count = FixedKTiles;
-        int last_stage = k_tile_count % DispatchPolicy::Stages;
+        int last_stage = (phase + k_tile_count) % DispatchPolicy::Stages;
         ElementScale *scale_a_smem_ptr = reinterpret_cast<ElementScale *>(tAsA(_, _, _, last_stage).data().get());
         ElementScale *scale_b_smem_ptr = reinterpret_cast<ElementScale *>(tBsB(_, _, _, last_stage).data().get());
         Tensor sSA = make_tensor(make_smem_ptr(scale_a_smem_ptr), SmemLayoutScaleA{});
@@ -336,18 +347,29 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
         bool scaleCopySendDone = false;
 
         // B can prefetch while A waits. The first CTA barrier orders subsequent scale reads.
-        Policy::wait(ready, row0, warp_idx);
+        if constexpr (PrefetchNext) {
+            if (warp_idx == 0 && !prefetched_a)
+                ready.wait_producer(row0, CTA_M);
+        } else {
+            Policy::wait(ready, row0, warp_idx);
+        }
         constexpr bool SplitInitialAIU = SplitAIU || (Policy::SplitPrologue && WARP_NUM >= 2);
         CUTLASS_PRAGMA_UNROLL
         for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
-            if (k_tile_count > 0) {
-                {
-                    copy_aiu<SplitInitialAIU>(gmem_tiled_copy_A, tAgA(_, _, _, *k_tile_iter), tAsA(_, _, _, k_pipe),
-                                              gmem_tiled_copy_B, tBgB(_, _, _, *k_tile_iter), tBsB(_, _, _, k_pipe),
+            const int dest = (phase + k_pipe) % DispatchPolicy::Stages;
+            if (!PrefetchNext || first || k_pipe == DispatchPolicy::Stages - 1) {
+                if (k_tile_count > 0) {
+                    copy_aiu<SplitInitialAIU>(gmem_tiled_copy_A, tAgA(_, _, _, *k_tile_iter), tAsA(_, _, _, dest),
+                                              gmem_tiled_copy_B, tBgB(_, _, _, *k_tile_iter), tBsB(_, _, _, dest),
                                               warp_idx);
                 }
+                cp_async_fence();
+            } else if (warp_idx == 0 && k_pipe >= prefetched_a) {
+                // B already has S-1 groups. Complete A in K order so wait_group<S-1>
+                // retires A[0] even when its first successful probe was late.
+                copy(gmem_tiled_copy_A, tAgA(_, _, _, *k_tile_iter), tAsA(_, _, _, dest));
+                cp_async_fence();
             }
-            cp_async_fence();
             --k_tile_count;
             ++k_tile_iter;
         }
@@ -443,14 +465,14 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
         //
 
         // Current pipe index in smem to read from
-        int smem_pipe_read = 0;
+        int smem_pipe_read = phase;
         // Current pipe index in smem to write to
-        int smem_pipe_write = 0;
+        int smem_pipe_write = phase;
 
         Tensor tCsA_p = tCsA(_, _, _, smem_pipe_read);
         Tensor tCsB_p = tCsB(_, _, _, smem_pipe_read);
-        Tensor tCsSA_p = tCsSA(_, _, _, smem_pipe_read);
-        Tensor tCsSB_p = tCsSB(_, _, _, smem_pipe_read);
+        Tensor tCsSA_p = tCsSA(_, _, _, 0);
+        Tensor tCsSB_p = tCsSB(_, _, _, 0);
 
         // Size of the register pipeline
         auto K_BLOCK_MAX = size<2>(tCrA_copy_view);
@@ -533,6 +555,22 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
                     copy_if(gmem_tiled_copy_scaleA, tSpSA, tSgSA(_, _, _, 0), tSsSA(_, _, _, 0));
                     copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_, _, _, 0), tSsSB(_, _, _, 0));
                     scaleCopySendDone = true;
+                } else if constexpr (PrefetchNext) {
+                    if (next_row >= 0) {
+                        const int next_k = -1 - k_tile_count;
+                        if (warp_idx == int(SplitInitialAIU)) {
+                            auto next_b = gmem_thr_copy_B.partition_S(get<1>(next_inputs));
+                            copy(gmem_tiled_copy_B, next_b(_, _, _, next_k), tBsB(_, _, _, smem_pipe_write));
+                        }
+                        // Reprobe through the last K step without stalling this tile.
+                        // A can trail B, but never skip an earlier A group or the scale slot.
+                        if (warp_idx == 0 && (next_a_count || ready.try_wait_producer(next_row, CTA_M))) {
+                            const int dest = (last_stage + 1 + next_a_count) % DispatchPolicy::Stages;
+                            auto next_a = gmem_thr_copy_A.partition_S(get<0>(next_inputs));
+                            copy(gmem_tiled_copy_A, next_a(_, _, _, next_a_count), tAsA(_, _, _, dest));
+                            ++next_a_count;
+                        }
+                    }
                 }
                 cp_async_fence();
 
@@ -596,9 +634,12 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
                 process_tile(NativeCopy);
         }
 
-        // TODO: original cutlass3 miss this sync
-        cp_async_wait<0>();
-        Policy::sync();
+        // The last refill's wait_group<S-2> and CTA barrier retire the scale
+        // group before issuing next[S-2]. Drain everything only at the grid tail.
+        if (!PrefetchNext || next_row < 0) {
+            cp_async_wait<0>();
+            Policy::sync();
+        }
 
         copy(smem_tiled_copy_ScaleA, tCsSA_p(_, _, Int<0>{}), tCrSA_copy_view(_, _, Int<0>{}));
         copy(smem_tiled_copy_ScaleB, tCsSB_p(_, Int<0>{}, _), tCrSB_copy_view(_, Int<0>{}, _));
@@ -610,6 +651,15 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
             }
         }
 
+        auto dequant = [&](auto i, int m, int n) {
+            return mma_acc(i, m, n) * tCrSA(i, m, Int<0>{}) * tCrSB(i, Int<0>{}, n);
+        };
+        if constexpr (VectorStore) {
+            store(dequant);
+            Policy::sync();
+            return next_a_count;
+        }
+
         // dequantize
         CUTLASS_PRAGMA_UNROLL
         for (int n = 0; n < cute::size<2>(accum); ++n) {
@@ -617,12 +667,13 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
             for (int m = 0; m < cute::size<1>(accum); ++m) {
                 CUTLASS_PRAGMA_UNROLL
                 for (int i = 0; i < cute::size<0>(accum); ++i) {
-                    accum(i, m, n) = mma_acc(i, m, n) * tCrSA(i, m, Int<0>{}) * tCrSB(i, Int<0>{}, n);
+                    accum(i, m, n) = dequant(i, m, n);
                 }
             }
         }
 
         Policy::sync();
+        return next_a_count;
     }
 };
 /////////////////////////////////////////////////////////////////////////////////////////////////
